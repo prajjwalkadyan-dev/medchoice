@@ -662,57 +662,60 @@ export function DocumentViewerModal({
 
   useEffect(() => {
     let active = true;
-    setSignedFileUrl(null);
-    setSignedJpgUrl(null);
-    setAnalysisResult(null);
-    setAnalyzing(false);
-    setRxExplanation(null);
-    setExplainingRx(false);
+    queueMicrotask(() => {
+      if (!active) return;
+      setSignedFileUrl(null);
+      setSignedJpgUrl(null);
+      setAnalysisResult(null);
+      setAnalyzing(false);
+      setRxExplanation(null);
+      setExplainingRx(false);
 
-    if (document) {
-      const isRx =
-        document.category === 'Prescriptions' ||
-        Boolean(document.verificationId);
+      if (document) {
+        const isRx =
+          document.category === 'Prescriptions' ||
+          Boolean(document.verificationId);
 
-      if (!document.pdfUrl && !document.fileUrl && (patientId || actorId)) {
-        void recordSupabaseAuditLog({
-          userId: patientId ?? actorId ?? null,
-          recordId: document.id,
-          action: 'record_view',
-          actorId: actorId ?? patientId ?? null,
-          metadata: { title: document.title, category: document.category },
-        });
-      }
-
-      void (async () => {
-        const [resolvedFile, resolvedJpg] = await Promise.all([
-          resolveSignedStorageUrl(document.pdfUrl || document.fileUrl, {
-            bucket: isRx ? PRESCRIPTION_FILES_BUCKET : HEALTH_RECORDS_BUCKET,
+        if (!document.pdfUrl && !document.fileUrl && (patientId || actorId)) {
+          void recordSupabaseAuditLog({
+            userId: patientId ?? actorId ?? null,
             recordId: document.id,
-            patientId: patientId ?? null,
+            action: 'record_view',
             actorId: actorId ?? patientId ?? null,
-            logView: Boolean(document.pdfUrl || document.fileUrl),
-          }),
-          resolveSignedStorageUrl(document.jpgUrl, {
-            bucket: PRESCRIPTION_FILES_BUCKET,
-            recordId: document.id,
-            patientId: patientId ?? null,
-            actorId: actorId ?? patientId ?? null,
-            logView: false,
-          }),
-        ]);
-        if (!active) return;
-        setSignedFileUrl(resolvedFile);
-        setSignedJpgUrl(resolvedJpg);
-      })();
+            metadata: { title: document.title, category: document.category },
+          });
+        }
 
-      if (autoAnalyze) {
-        void runAiAnalysis(document, analysisLang);
+        void (async () => {
+          const [resolvedFile, resolvedJpg] = await Promise.all([
+            resolveSignedStorageUrl(document.pdfUrl || document.fileUrl, {
+              bucket: isRx ? PRESCRIPTION_FILES_BUCKET : HEALTH_RECORDS_BUCKET,
+              recordId: document.id,
+              patientId: patientId ?? null,
+              actorId: actorId ?? patientId ?? null,
+              logView: Boolean(document.pdfUrl || document.fileUrl),
+            }),
+            resolveSignedStorageUrl(document.jpgUrl, {
+              bucket: PRESCRIPTION_FILES_BUCKET,
+              recordId: document.id,
+              patientId: patientId ?? null,
+              actorId: actorId ?? patientId ?? null,
+              logView: false,
+            }),
+          ]);
+          if (!active) return;
+          setSignedFileUrl(resolvedFile);
+          setSignedJpgUrl(resolvedJpg);
+        })();
+
+        if (autoAnalyze) {
+          void runAiAnalysis(document, analysisLang);
+        }
+        if (autoExplainRx) {
+          void runRxExplain(document, analysisLang);
+        }
       }
-      if (autoExplainRx) {
-        void runRxExplain(document, analysisLang);
-      }
-    }
+    });
     return () => {
       active = false;
     };

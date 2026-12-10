@@ -31,7 +31,6 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { supabase } from '../../services/supabase';
 
 import {
-  PrimaryButton,
   ScreenContainer,
   SurfaceCard,
   THEME_COLORS,
@@ -90,7 +89,7 @@ export default function PatientHomeScreen() {
     isSuperAdmin,
     setAdminPreviewRole,
   } = useAuth();
-  const { activeMember, activeMemberId, seniorMode, bodyTextClass } =
+  const { activeMember, activeMemberId, seniorMode } =
     useFamily();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -174,8 +173,8 @@ export default function PatientHomeScreen() {
     activeMemberId,
     activeMember.fullName,
     displayName,
-    user?.id,
-    authProfile?.allergies,
+    user,
+    authProfile,
   ]);
 
   useFocusEffect(
@@ -234,7 +233,7 @@ export default function PatientHomeScreen() {
       return () => {
         void supabase.removeChannel(channel);
       };
-    }, [activeMemberId, isSupabaseConfigured, loadDashboard, user?.id])
+    }, [activeMemberId, isSupabaseConfigured, loadDashboard, user])
   );
 
   const firstName = useMemo(() => {

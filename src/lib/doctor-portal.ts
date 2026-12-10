@@ -1,4 +1,9 @@
-import { readJsonStore, writeJsonStore } from '@/lib/local-store';
+import {
+  readJsonStore,
+  readScopedJsonStore,
+  writeJsonStore,
+  writeScopedJsonStore,
+} from '@/lib/local-store';
 
 export interface DoctorQueueAppointment {
   id: string;
@@ -60,23 +65,23 @@ export const DEFAULT_DOCTOR_QUEUE: DoctorQueueAppointment[] = [
 ];
 
 export const DEFAULT_CLINIC_SETUP: ClinicSetupProfile = {
-  doctorName: 'Dr. Meera Nair',
+  doctorName: '',
   partnerRole: 'doctor',
-  registrationNumber: 'NMC-2016-44120',
-  stateMedicalCouncil: 'Karnataka Medical Council',
-  yearOfRegistration: '2016',
-  university: 'Bangalore Medical College & Research Institute',
-  verificationStatus: 'verified',
-  degreeCertName: 'MBBS_MD_Certificate.pdf',
-  govIdName: 'Medical_Council_ID.jpg',
-  clinicName: 'Sunrise Care Polyclinic',
-  degrees: 'MBBS, MD',
-  specialty: 'General Medicine',
-  famousFor: ['Fever', 'Viral Flu', 'Child Care', 'Acidity'],
+  registrationNumber: '',
+  stateMedicalCouncil: '',
+  yearOfRegistration: '',
+  university: '',
+  verificationStatus: 'pending',
+  degreeCertName: '',
+  govIdName: '',
+  clinicName: '',
+  degrees: '',
+  specialty: '',
+  famousFor: [],
   consultationFee: '500',
-  phone: '+91 98450 12345',
-  timings: 'Mon – Sat, 9:30 AM – 1:30 PM',
-  address: '14 Green Park Main Road, Sector 4, Bengaluru 560034',
+  phone: '',
+  timings: '',
+  address: '',
   acceptingBookings: true,
 };
 
@@ -96,33 +101,45 @@ export async function saveDoctorQueue(
 }
 
 export async function loadClinicSetup(
-  fallbackDoctorName?: string | null
+  fallbackDoctorName?: string | null,
+  userId?: string | null
 ): Promise<ClinicSetupProfile> {
-  const stored = await readJsonStore<Partial<ClinicSetupProfile> | null>(
-    CLINIC_SETUP_STORAGE_KEY,
-    null
-  );
+  const stored = userId?.trim()
+    ? await readScopedJsonStore<Partial<ClinicSetupProfile> | null>(
+        userId,
+        'clinic_setup',
+        null
+      )
+    : await readJsonStore<Partial<ClinicSetupProfile> | null>(
+        CLINIC_SETUP_STORAGE_KEY,
+        null
+      );
   if (stored) {
     return {
       ...DEFAULT_CLINIC_SETUP,
       ...stored,
       verificationStatus:
-        stored.verificationStatus === 'pending'
-          ? 'pending'
+        stored.verificationStatus === 'verified'
+          ? 'verified'
           : stored.verificationStatus === 'rejected'
             ? 'rejected'
-            : 'verified',
+            : 'pending',
     };
   }
   return {
     ...DEFAULT_CLINIC_SETUP,
-    doctorName: fallbackDoctorName?.trim() || DEFAULT_CLINIC_SETUP.doctorName,
+    doctorName: fallbackDoctorName?.trim() || '',
   };
 }
 
 export async function saveClinicSetup(
-  profile: ClinicSetupProfile
+  profile: ClinicSetupProfile,
+  userId?: string | null
 ): Promise<void> {
+  if (userId?.trim()) {
+    await writeScopedJsonStore(userId, 'clinic_setup', profile);
+    return;
+  }
   await writeJsonStore(CLINIC_SETUP_STORAGE_KEY, profile);
 }
 

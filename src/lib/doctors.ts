@@ -1,5 +1,3 @@
-import { loadClinicSetup } from '@/lib/doctor-portal';
-import { loadAdminVerifications } from '@/lib/ecosystem-store';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 
 export type DoctorGender = 'Male' | 'Female';
@@ -298,48 +296,6 @@ function normalizeKnownFor(value: unknown): string[] {
       .filter(Boolean);
   }
   return ['General Consultation'];
-}
-
-function normalizeDoctorRow(row: Record<string, unknown>, idx: number): DoctorProfile {
-  const fallback = FALLBACK_DOCTORS[idx % FALLBACK_DOCTORS.length];
-  return {
-    id: String(row.id ?? fallback.id),
-    name: String(row.full_name ?? row.name ?? fallback.name),
-    degrees: String(row.degrees ?? fallback.degrees),
-    specialty: String(row.specialty ?? fallback.specialty),
-    gender: row.gender === 'Male' || row.gender === 'Female' ? row.gender : fallback.gender,
-    availability:
-      row.availability === 'ASAP' || row.availability === 'Flexible'
-        ? row.availability
-        : fallback.availability,
-    timeOfDay: fallback.timeOfDay,
-    distanceKm: Number(row.distance_km ?? fallback.distanceKm),
-    supportsVideoVisit:
-      typeof row.supports_video_visit === 'boolean'
-        ? row.supports_video_visit
-        : fallback.supportsVideoVisit,
-    registrationNumber: String(
-      row.medical_registration_number ??
-        row.registration_number ??
-        fallback.registrationNumber
-    ),
-    experienceYears: Number(row.experience_years ?? fallback.experienceYears),
-    verificationStatus:
-      row.verification_status === 'pending' ? 'pending' : 'verified',
-    knownFor: normalizeKnownFor(row.known_for ?? row.famous_for ?? fallback.knownFor),
-    clinicName: String(row.clinic_name ?? fallback.clinicName),
-    clinicAddress: String(row.clinic_address ?? row.address ?? fallback.clinicAddress),
-    city: String(row.city ?? 'India'),
-    phone: String(row.phone ?? fallback.phone),
-    latitude: Number(row.latitude ?? fallback.latitude),
-    longitude: Number(row.longitude ?? fallback.longitude),
-    rating: Number(row.rating ?? fallback.rating),
-    reviewCount: Number(row.review_count ?? fallback.reviewCount),
-    consultationFee: Number(row.consultation_fee ?? fallback.consultationFee),
-    timings: String(row.timings ?? fallback.timings),
-    distanceLabel: String(row.distance_label ?? fallback.distanceLabel),
-    reviews: fallback.reviews,
-  };
 }
 
 export function buildGoogleMapsDirectionsUrl(input: {

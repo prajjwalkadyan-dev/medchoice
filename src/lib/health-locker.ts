@@ -158,14 +158,6 @@ function resolveMemberScope(memberId?: string | null): string {
   return memberId?.trim() || 'self';
 }
 
-const MEMBER_DEFAULT_PROFILES: Record<string, PatientProfileData> = {};
-
-const MEMBER_DEFAULT_HISTORY: Record<string, MedicalHistoryEntry[]> = {};
-
-const MEMBER_DEFAULT_DOCS: Record<string, HealthDocument[]> = {};
-
-const MEMBER_DEFAULT_VITALS: Record<string, PatientVitals> = {};
-
 export const VAULT_FOLDERS: VaultFolder[] = [
   'X-Ray',
   'Diagnostic Reports',
@@ -1193,10 +1185,12 @@ export async function uploadHealthDocument(input: {
   mimeType: string;
   patientId?: string | null;
   memberId?: string | null;
+  sourceType?: VerificationSource;
 }): Promise<{ document: HealthDocument; syncedToSupabase: boolean }> {
   const todayIso = new Date().toISOString().split('T')[0];
   let storedPathOrUri: string | null = input.uri;
   let syncedToSupabase = false;
+  const resolvedSourceType: VerificationSource = input.sourceType ?? 'user_upload';
 
   let createdDoc: HealthDocument = {
     id: `doc-${Date.now()}`,
@@ -1204,7 +1198,7 @@ export async function uploadHealthDocument(input: {
     category: input.category,
     issuerName: input.issuerName.trim() || 'Uploaded by You',
     documentDate: todayIso,
-    sourceType: 'user_upload',
+    sourceType: resolvedSourceType,
     prescriptionStatus:
       input.category === 'Prescriptions' ? 'pending_verification' : undefined,
     verifiedByDoctorId: null,
@@ -1242,7 +1236,7 @@ export async function uploadHealthDocument(input: {
             category: input.category,
             issuer_name: input.issuerName.trim() || 'Uploaded by You',
             document_date: todayIso,
-            source_type: 'user_upload',
+            source_type: resolvedSourceType,
             file_url: storagePath,
             mime_type: input.mimeType,
           })

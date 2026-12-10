@@ -1,3 +1,4 @@
+import * as DocumentPicker from 'expo-document-picker';
 import { useFocusEffect, useRouter } from 'expo-router';
 import {
   ArrowLeftRight,
@@ -5,13 +6,14 @@ import {
   Building2,
   CheckCircle2,
   Clock,
+  FileCheck2,
   FileText,
+  KeyRound,
   LogOut,
   Plus,
   ShieldAlert,
   Stethoscope,
   Upload,
-  Users,
 } from 'lucide-react-native';
 import React, { useCallback, useState } from 'react';
 import { Alert, Pressable, Text, TextInput, View } from 'react-native';
@@ -32,30 +34,75 @@ import {
   pushNotification,
   saveHospitalOrg,
 } from '@/lib/ecosystem-store';
-import { uploadHealthDocument } from '@/lib/health-locker';
+import {
+  redeemDoctorPinSession,
+  uploadHealthDocument,
+} from '@/lib/health-locker';
+import { isSupabaseConfigured, supabase } from '../../services/supabase';
+
+interface PickedReportFile {
+  uri: string;
+  name: string;
+  mimeType: string;
+}
 
 export default function HospitalDashboardScreen() {
   const router = useRouter();
-  const { isSuperAdmin, setAdminPreviewRole, signOut } = useAuth();
+  const { user, doctorApplication, isSuperAdmin, setAdminPreviewRole, signOut } =
+    useAuth();
 
   const [org, setOrg] = useState<HospitalOrgProfile | null>(null);
+  const [todayVisitsCount, setTodayVisitsCount] = useState<number | null>(null);
   const [newDocName, setNewDocName] = useState('');
   const [newDocSpec, setNewDocSpec] = useState('');
+
+  // Consented patient diagnostic report binding state
+  const [patientPin, setPatientPin] = useState('');
+  const [unlockedPatient, setUnlockedPatient] = useState<{
+    patientId: string;
+    patientName: string;
+    memberSlug: string;
+  } | null>(null);
+  const [unlockingPin, setUnlockingPin] = useState(false);
+
   const [reportTitle, setReportTitle] = useState('');
-  const [reportUploadedMsg, setReportUploadedMsg] = useState(false);
+  const [pickedFile, setPickedFile] = useState<PickedReportFile | null>(null);
+  const [uploadingReport, setUploadingReport] = useState(false);
+  const [reportUploadedMsg, setReportUploadedMsg] = useState<string | null>(null);
 
   useFocusEffect(
     useCallback(() => {
       let active = true;
       async function load() {
-        const data = await loadHospitalOrg();
-        if (active) setOrg(data);
+        const data = await loadHospitalOrg(user?.id ?? null, doctorApplication);
+        if (!active) return;
+        setOrg(data);
+
+        if (isSupabaseConfigured && doctorApplication?.id) {
+          try {
+            const todayIso = new Date().toISOString().split('T')[0];
+            const { count, error } = await supabase
+              .from('appointments')
+              .select('id', { count: 'exact', head: true })
+              .eq('doctor_application_id', doctorApplication.id)
+              .eq('appointment_date', todayIso)
+              .neq('status', 'cancelled');
+
+            if (active && !error && typeof count === 'number') {
+              setTodayVisitsCount(count);
+            }
+          } catch {
+            if (active) setTodayVisitsCount(null);
+          }
+        } else if (active) {
+          setTodayVisitsCount(null);
+        }
       }
       void load();
       return () => {
         active = false;
       };
-    }, [])
+    }, [doctorApplication, user?.id])
   );
 
   if (!org) return null;
@@ -70,44 +117,129 @@ export default function HospitalDashboardScreen() {
           id: `hd-${Date.now()}`,
           name: newDocName.trim(),
           specialty: newDocSpec.trim(),
-          schedule: 'Mon–Sat • 10:00 AM – 2:00 PM',
+          schedule: 'Clinic schedule to be confirmed',
           verified: false,
         },
       ],
     };
     setOrg(updated);
-    await saveHospitalOrg(updated);
+    await saveHospitalOrg(updated, user?.id ?? null);
     setNewDocName('');
     setNewDocSpec('');
   }
 
-  async function handlePartnerReportUpload() {
-    if (!org || !reportTitle.trim()) {
+  async function handleUnlockPatientByPin() {
+    const cleaned = patientPin.trim();
+    if (!/^\d{6}$/.test(cleaned)) {
       Alert.alert(
-        'Report Title Required',
-        'Enter the diagnostic report title before uploading to the patient vault.'
+        'Invalid PIN',
+        'Ask the patient for their 6-digit Health Locker PIN.'
       );
       return;
     }
 
-    await uploadHealthDocument({
-      title: reportTitle.trim(),
-      category: 'Lab Reports',
-      issuerName: org.name,
-      uri: '',
-      fileName: `${reportTitle.trim().replace(/\s+/g, '_')}.pdf`,
-      mimeType: 'application/pdf',
-      patientId: null,
-    });
+    setUnlockingPin(true);
+    try {
+      const res = await redeemDoctorPinSession(cleaned, user?.id ?? null);
+      if (!res.ok || !res.patientId) {
+        Alert.alert(
+          'Consent PIN Rejected',
+          res.error || 'PIN is invalid, expired, revoked, or caller not verified.'
+        );
+        return;
+      }
 
-    await pushNotification({
-      title: 'Hospital Report Synced',
-      body: `${org.name} uploaded "${reportTitle.trim()}" to your Health Vault.`,
-      category: 'report',
-    });
+      setUnlockedPatient({
+        patientId: res.patientId,
+        patientName: res.patientName || 'Consented Patient',
+        memberSlug: res.familyMemberSlug || 'self',
+      });
+      setPatientPin('');
+      setReportUploadedMsg(null);
+    } finally {
+      setUnlockingPin(false);
+    }
+  }
 
-    setReportTitle('');
-    setReportUploadedMsg(true);
+  async function handlePickReportFile() {
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: ['application/pdf', 'image/*'],
+        copyToCacheDirectory: true,
+      });
+      if (picked.canceled || !picked.assets[0]?.uri) return;
+      const asset = picked.assets[0];
+      setPickedFile({
+        uri: asset.uri,
+        name: asset.name || `Diagnostic_Report_${Date.now()}.pdf`,
+        mimeType: asset.mimeType || 'application/pdf',
+      });
+      setReportUploadedMsg(null);
+    } catch {
+      Alert.alert('File Picker Error', 'Unable to select diagnostic report file.');
+    }
+  }
+
+  async function handlePartnerReportUpload() {
+    if (!org) return;
+    if (!unlockedPatient) {
+      Alert.alert(
+        'Patient Consent Required',
+        'Unlock a patient account via their 6-digit Health Locker PIN before uploading a diagnostic report.'
+      );
+      return;
+    }
+    if (!reportTitle.trim()) {
+      Alert.alert(
+        'Report Title Required',
+        'Enter the diagnostic report title before uploading.'
+      );
+      return;
+    }
+    if (!pickedFile?.uri) {
+      Alert.alert(
+        'Report File Required',
+        'Select a PDF or image diagnostic file from this device before syncing.'
+      );
+      return;
+    }
+
+    setUploadingReport(true);
+    try {
+      const result = await uploadHealthDocument({
+        title: reportTitle.trim(),
+        category: 'Lab Reports',
+        issuerName: org.name,
+        uri: pickedFile.uri,
+        fileName: pickedFile.name,
+        mimeType: pickedFile.mimeType,
+        patientId: unlockedPatient.patientId,
+        memberId: unlockedPatient.memberSlug,
+        sourceType: 'diagnostic_lab',
+      });
+
+      if (!result.syncedToSupabase) {
+        Alert.alert(
+          'Cloud Sync Incomplete',
+          'The report file could not be synced to the patient’s remote Supabase Health Vault. Ensure your partner account is verified and the patient PIN session is active.'
+        );
+        return;
+      }
+
+      await pushNotification({
+        title: 'Hospital Report Synced',
+        body: `${org.name} uploaded "${reportTitle.trim()}" for ${unlockedPatient.patientName}.`,
+        category: 'report',
+      });
+
+      setReportTitle('');
+      setPickedFile(null);
+      setReportUploadedMsg(
+        `Synced "${result.document.title}" to ${unlockedPatient.patientName}'s encrypted Health Vault.`
+      );
+    } finally {
+      setUploadingReport(false);
+    }
   }
 
   return (
@@ -116,9 +248,7 @@ export default function HospitalDashboardScreen() {
         <MedchoiceLogo size="sm" />
         <StatusBadge
           label={org.verificationStatus}
-          variant={
-            org.verificationStatus === 'Verified' ? 'benefit' : 'warning'
-          }
+          variant={org.verificationStatus === 'Verified' ? 'benefit' : 'warning'}
           icon={
             org.verificationStatus === 'Verified' ? (
               <BadgeCheck size={16} color={THEME_COLORS.primaryDark} />
@@ -149,27 +279,29 @@ export default function HospitalDashboardScreen() {
         <View className="bg-soft-orange-bg border border-soft-orange-border rounded-2xl p-3.5 flex-row items-start gap-2.5">
           <ShieldAlert size={19} color={THEME_COLORS.softOrangeText} />
           <Text className="flex-1 text-base text-soft-orange-text leading-6">
-            Organisation pending Super-Admin verification. Approve it in the Admin Dashboard to display the verified badge.
+            Organisation pending Super-Admin verification. Live diagnostic report uploads require an approved Partner application.
           </Text>
         </View>
       ) : null}
 
-      {/* Analytics Row */}
+      {/* Analytics Row (Live counts only — no fabricated visit numbers) */}
       <View className="flex-row gap-2.5">
         <SurfaceCard className="flex-1 items-center py-3.5">
           <Text className="text-2xl font-bold text-navy">
             {org.affiliatedDoctors.length}
           </Text>
-          <Text className="text-base text-slate-600">Doctors</Text>
+          <Text className="text-base text-slate-600">Roster Doctors</Text>
         </SurfaceCard>
         <SurfaceCard className="flex-1 items-center py-3.5">
           <Text className="text-2xl font-bold text-primary-dark">
-            {org.staffMembers.length}
+            {doctorApplication?.current_serving_token ?? '--'}
           </Text>
-          <Text className="text-base text-slate-600">Staff</Text>
+          <Text className="text-base text-slate-600">Queue Token</Text>
         </SurfaceCard>
         <SurfaceCard className="flex-1 items-center py-3.5">
-          <Text className="text-2xl font-bold text-navy">18</Text>
+          <Text className="text-2xl font-bold text-navy">
+            {todayVisitsCount !== null ? todayVisitsCount : '--'}
+          </Text>
           <Text className="text-base text-slate-600">Today Visits</Text>
         </SurfaceCard>
       </View>
@@ -179,34 +311,45 @@ export default function HospitalDashboardScreen() {
         <View className="flex-row items-center gap-2">
           <Stethoscope size={20} color={THEME_COLORS.primaryDark} />
           <Text className="text-lg font-bold text-navy">
-            Affiliated Doctors &amp; Schedules
+            Clinic Doctor Roster (Local Note)
           </Text>
         </View>
+        <Text className="text-sm text-slate-600 leading-5">
+          Track roster schedules for your clinic. Each clinician must complete separate credential verification in the Partner Portal before issuing verified prescriptions.
+        </Text>
 
-        {org.affiliatedDoctors.map((doc) => (
-          <View
-            key={doc.id}
-            className="bg-canvas border border-surface-border rounded-xl p-3 gap-1"
-          >
-            <View className="flex-row items-center justify-between gap-2">
-              <Text className="text-base font-bold text-navy flex-1">
-                {doc.name}
-              </Text>
-              <StatusBadge
-                label={doc.verified ? 'Verified' : 'Pending'}
-                variant={doc.verified ? 'benefit' : 'warning'}
-              />
-            </View>
-            <Text className="text-base text-slate-700">{doc.specialty}</Text>
-            <Text className="text-base text-slate-600">{doc.schedule}</Text>
+        {org.affiliatedDoctors.length === 0 ? (
+          <View className="bg-canvas border border-surface-border rounded-xl p-3">
+            <Text className="text-base text-slate-600">
+              No affiliated doctors listed in your local clinic roster yet.
+            </Text>
           </View>
-        ))}
+        ) : (
+          org.affiliatedDoctors.map((doc) => (
+            <View
+              key={doc.id}
+              className="bg-canvas border border-surface-border rounded-xl p-3 gap-1"
+            >
+              <View className="flex-row items-center justify-between gap-2">
+                <Text className="text-base font-bold text-navy flex-1">
+                  {doc.name}
+                </Text>
+                <StatusBadge
+                  label={doc.verified ? 'Verified' : 'Unverified Note'}
+                  variant={doc.verified ? 'benefit' : 'warning'}
+                />
+              </View>
+              <Text className="text-base text-slate-700">{doc.specialty}</Text>
+              <Text className="text-base text-slate-600">{doc.schedule}</Text>
+            </View>
+          ))
+        )}
 
         <View className="gap-2 pt-1">
           <TextInput
             value={newDocName}
             onChangeText={setNewDocName}
-            placeholder="Onboard Doctor Name (e.g., Dr. Anil Kapoor)"
+            placeholder="Add Doctor Name to Clinic Roster"
             placeholderTextColor="#64748B"
             className="min-h-[48px] bg-canvas border border-surface-border rounded-xl px-3.5 text-base text-ink"
           />
@@ -229,29 +372,6 @@ export default function HospitalDashboardScreen() {
         </View>
       </SurfaceCard>
 
-      {/* Staff & Role Permissions */}
-      <SurfaceCard className="gap-2.5">
-        <View className="flex-row items-center gap-2">
-          <Users size={20} color={THEME_COLORS.navy} />
-          <Text className="text-lg font-bold text-navy">
-            Staff Accounts &amp; Role Permissions
-          </Text>
-        </View>
-        {org.staffMembers.map((st) => (
-          <View
-            key={st.id}
-            className="bg-canvas border border-surface-border rounded-xl p-3 gap-0.5"
-          >
-            <Text className="text-base font-bold text-navy">
-              {st.name} • {st.role}
-            </Text>
-            <Text className="text-base text-primary-dark">
-              Access: {st.permission}
-            </Text>
-          </View>
-        ))}
-      </SurfaceCard>
-
       {/* Diagnostic Report Upload to Consented Patient Vault */}
       <SurfaceCard className="gap-3">
         <View className="flex-row items-center gap-2">
@@ -261,26 +381,72 @@ export default function HospitalDashboardScreen() {
           </Text>
         </View>
 
+        <View className="bg-canvas border border-surface-border rounded-xl p-3 gap-2.5">
+          <Text className="text-base font-semibold text-navy">
+            1. Bind Patient via 6-Digit Consent PIN
+          </Text>
+          {unlockedPatient ? (
+            <View className="bg-mint border border-primary-border rounded-xl p-2.5 flex-row items-center justify-between gap-2">
+              <Text className="text-base font-bold text-primary-dark flex-1">
+                Unlocked: {unlockedPatient.patientName} ({unlockedPatient.memberSlug})
+              </Text>
+              <Pressable onPress={() => setUnlockedPatient(null)}>
+                <Text className="text-sm font-bold text-navy">Change</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View className="flex-row gap-2">
+              <TextInput
+                value={patientPin}
+                onChangeText={(v) => setPatientPin(v.replace(/\D/g, '').slice(0, 6))}
+                keyboardType="number-pad"
+                placeholder="6-digit PIN"
+                placeholderTextColor="#64748B"
+                maxLength={6}
+                className="flex-1 min-h-[48px] bg-surface border border-surface-border rounded-xl px-3.5 text-base font-bold text-navy"
+              />
+              <Pressable
+                disabled={unlockingPin}
+                onPress={() => void handleUnlockPatientByPin()}
+                className="min-h-[48px] px-4 rounded-xl bg-navy flex-row items-center gap-1.5"
+              >
+                <KeyRound size={17} color="#FFFFFF" />
+                <Text className="text-base font-bold text-white">
+                  {unlockingPin ? 'Checking...' : 'Unlock'}
+                </Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+
         <FormField
-          label="Report Title"
+          label="2. Report Title"
           placeholder="e.g., Lipid Profile & Liver Function Panel"
           value={reportTitle}
           onChangeText={(v) => {
             setReportTitle(v);
-            setReportUploadedMsg(false);
+            setReportUploadedMsg(null);
           }}
+        />
+
+        <PrimaryButton
+          label={pickedFile ? `Selected: ${pickedFile.name}` : '3. Choose Diagnostic PDF / Image'}
+          variant="outline"
+          icon={<FileCheck2 size={19} color={THEME_COLORS.navy} />}
+          onPress={() => void handlePickReportFile()}
         />
 
         {reportUploadedMsg ? (
           <StatusBadge
-            label="Report synced to Patient Health Vault"
+            label={reportUploadedMsg}
             variant="benefit"
             icon={<CheckCircle2 size={16} color={THEME_COLORS.primaryDark} />}
           />
         ) : null}
 
         <PrimaryButton
-          label="Sync Diagnostic Report"
+          label="Sync Diagnostic Report to Patient"
+          loading={uploadingReport}
           icon={<Upload size={19} color={THEME_COLORS.navy} />}
           onPress={() => void handlePartnerReportUpload()}
         />

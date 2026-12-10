@@ -74,11 +74,10 @@ export default function PatientLoginScreen() {
   } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    if (params.setup === '1' && session) {
-      setStep('profile_setup');
-    }
-  }, [params.setup, session]);
+  const effectiveStep =
+    params.setup === '1' && session && step === 'enter_email'
+      ? 'profile_setup'
+      : step;
 
   useEffect(() => {
     if (resendSeconds <= 0) return;
@@ -238,7 +237,7 @@ export default function PatientLoginScreen() {
       <View className="flex-row items-center justify-between">
         <Pressable
           onPress={() => {
-            if (step === 'enter_otp') {
+            if (effectiveStep === 'enter_otp') {
               setStep('enter_email');
               setStatusMessage(null);
             } else if (router.canGoBack()) {
@@ -257,18 +256,18 @@ export default function PatientLoginScreen() {
 
       <ScreenHeader
         title={
-          step === 'profile_setup'
+          effectiveStep === 'profile_setup'
             ? '1-Step Profile Setup'
             : 'Email OTP Sign In'
         }
         subtitle={
-          step === 'profile_setup'
+          effectiveStep === 'profile_setup'
             ? 'Saved securely to your MEDCHOICE profile and cached offline for Emergency SOS.'
             : 'Enter your email address to receive a live 6-digit verification passcode.'
         }
       />
 
-      {step === 'enter_email' ? (
+      {effectiveStep === 'enter_email' ? (
         <SurfaceCard className="gap-4">
           <FormField
             label="Email Address *"
@@ -309,7 +308,7 @@ export default function PatientLoginScreen() {
         </SurfaceCard>
       ) : null}
 
-      {step === 'enter_otp' ? (
+      {effectiveStep === 'enter_otp' ? (
         <SurfaceCard className="gap-4">
           <Text className="text-base font-semibold text-ink leading-6">
             Enter the 6-digit code sent to{' '}
@@ -380,7 +379,7 @@ export default function PatientLoginScreen() {
         </SurfaceCard>
       ) : null}
 
-      {step === 'profile_setup' ? (
+      {effectiveStep === 'profile_setup' ? (
         <SurfaceCard className="gap-4">
           <FormField
             label="Full Name *"

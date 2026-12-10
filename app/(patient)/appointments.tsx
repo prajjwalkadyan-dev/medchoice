@@ -149,11 +149,11 @@ export default function PatientAppointmentsScreen() {
         active = false;
         void supabase.removeChannel(channel);
       };
-    }, [user?.id])
+    }, [user])
   );
 
   async function handleToggleReminder(id: string) {
-    const updated = await toggleAppointmentReminder(id);
+    const updated = await toggleAppointmentReminder(id, user?.id ?? null);
     setAppointments(updated);
   }
 

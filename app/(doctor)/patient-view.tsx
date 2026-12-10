@@ -14,7 +14,7 @@ import {
   Trash2,
   UserRound,
 } from 'lucide-react-native';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -108,17 +108,11 @@ export default function DoctorPatientViewScreen() {
   const [documents, setDocuments] = useState<HealthDocument[]>([]);
   const [pinEntry, setPinEntry] = useState('');
 
-  const [lockerSubTab, setLockerSubTab] = useState<'history' | 'reports'>(
-    section === 'reports' ? 'reports' : 'history'
-  );
-
-  useEffect(() => {
-    if (section === 'reports') {
-      setLockerSubTab('reports');
-    } else if (section === 'records') {
-      setLockerSubTab('history');
-    }
-  }, [section]);
+  const [lockerSubTabOverride, setLockerSubTabOverride] = useState<
+    'history' | 'reports' | null
+  >(null);
+  const lockerSubTab =
+    lockerSubTabOverride ?? (section === 'reports' ? 'reports' : 'history');
   const [viewingDoc, setViewingDoc] = useState<HealthDocument | null>(null);
 
   // Prescription Form State
@@ -554,7 +548,7 @@ export default function DoctorPatientViewScreen() {
             {/* Two Clean Sub-Tabs */}
             <View className="bg-canvas border border-surface-border rounded-2xl p-1 flex-row gap-1.5">
               <Pressable
-                onPress={() => setLockerSubTab('history')}
+                onPress={() => setLockerSubTabOverride('history')}
                 className={`flex-1 min-h-[48px] rounded-xl px-2 flex-row items-center justify-center gap-1.5 ${
                   lockerSubTab === 'history' ? 'bg-royal' : 'bg-transparent'
                 }`}
@@ -574,7 +568,7 @@ export default function DoctorPatientViewScreen() {
               </Pressable>
 
               <Pressable
-                onPress={() => setLockerSubTab('reports')}
+                onPress={() => setLockerSubTabOverride('reports')}
                 className={`flex-1 min-h-[48px] rounded-xl px-2 flex-row items-center justify-center gap-1.5 ${
                   lockerSubTab === 'reports' ? 'bg-royal' : 'bg-transparent'
                 }`}

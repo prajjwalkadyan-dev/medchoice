@@ -243,10 +243,17 @@ export default function PatientMedicinesScreen() {
     }
 
     if (incomingQ) {
-      setActiveTab('search');
-      setSearchMode('medicine');
-      setQuery(incomingQ);
-      void runLiveMedicineLookup(incomingQ);
+      let active = true;
+      queueMicrotask(() => {
+        if (!active) return;
+        setActiveTab('search');
+        setSearchMode('medicine');
+        setQuery(incomingQ);
+        void runLiveMedicineLookup(incomingQ);
+      });
+      return () => {
+        active = false;
+      };
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params.openId, params.q]);
@@ -322,13 +329,18 @@ export default function PatientMedicinesScreen() {
     const trimmed = query.trim();
 
     if (!trimmed) {
-      setSearchResults(medicines);
-      setSearchSource('local');
-      setResolvedBrand(null);
-      setNormalizedTerm(null);
-      setApiNotice(null);
-      setLiveSearching(false);
-      return;
+      queueMicrotask(() => {
+        if (!active) return;
+        setSearchResults(medicines);
+        setSearchSource('local');
+        setResolvedBrand(null);
+        setNormalizedTerm(null);
+        setApiNotice(null);
+        setLiveSearching(false);
+      });
+      return () => {
+        active = false;
+      };
     }
 
     // Show immediate local matches while debouncing remote RxNorm/OpenFDA call

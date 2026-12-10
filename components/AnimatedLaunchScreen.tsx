@@ -24,26 +24,26 @@ export function AnimatedLaunchScreen({
   const exitStartedRef = useRef(false);
 
   // Stage 1: Emblem entrance (0.0s - 0.5s)
-  const emblemOpacity = useRef(new Animated.Value(0)).current;
-  const emblemScale = useRef(new Animated.Value(0.75)).current;
+  const [emblemOpacity] = useState(() => new Animated.Value(0));
+  const [emblemScale] = useState(() => new Animated.Value(0.75));
 
   // Stage 2: Heartbeat pulse rings & ECG line sweep (0.4s - 1.2s)
-  const ring1Scale = useRef(new Animated.Value(0.85)).current;
-  const ring1Opacity = useRef(new Animated.Value(0)).current;
-  const ring2Scale = useRef(new Animated.Value(0.85)).current;
-  const ring2Opacity = useRef(new Animated.Value(0)).current;
-  const ecgOpacity = useRef(new Animated.Value(0)).current;
-  const ecgMaskX = useRef(new Animated.Value(0)).current;
+  const [ring1Scale] = useState(() => new Animated.Value(0.85));
+  const [ring1Opacity] = useState(() => new Animated.Value(0));
+  const [ring2Scale] = useState(() => new Animated.Value(0.85));
+  const [ring2Opacity] = useState(() => new Animated.Value(0));
+  const [ecgOpacity] = useState(() => new Animated.Value(0));
+  const [ecgMaskX] = useState(() => new Animated.Value(0));
 
   // Stage 3: Brand & Tagline reveal (0.7s - 1.3s)
-  const brandOpacity = useRef(new Animated.Value(0)).current;
-  const brandTranslateY = useRef(new Animated.Value(14)).current;
-  const taglineOpacity = useRef(new Animated.Value(0)).current;
-  const taglineTranslateY = useRef(new Animated.Value(10)).current;
+  const [brandOpacity] = useState(() => new Animated.Value(0));
+  const [brandTranslateY] = useState(() => new Animated.Value(14));
+  const [taglineOpacity] = useState(() => new Animated.Value(0));
+  const [taglineTranslateY] = useState(() => new Animated.Value(10));
 
   // Stage 4: Smooth exit (1.5s - 1.8s)
-  const containerOpacity = useRef(new Animated.Value(1)).current;
-  const containerScale = useRef(new Animated.Value(1)).current;
+  const [containerOpacity] = useState(() => new Animated.Value(1));
+  const [containerScale] = useState(() => new Animated.Value(1));
 
   useEffect(() => {
     const hapticTimer = setTimeout(() => {

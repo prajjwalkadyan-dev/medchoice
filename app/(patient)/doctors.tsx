@@ -109,9 +109,14 @@ export default function PatientDoctorsScreen() {
   const [quickBookError, setQuickBookError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (incomingFilter) {
-      setSearchText(incomingFilter);
-    }
+    if (!incomingFilter) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) setSearchText(incomingFilter);
+    });
+    return () => {
+      active = false;
+    };
   }, [incomingFilter]);
 
   const loadVerifiedDoctors = useCallback(async (showSpinner = false) => {

@@ -344,7 +344,79 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         .eq('user_id', authUser.id)
         .maybeSingle();
 
-      const resolvedApp = (appRow as DoctorApplicationRow | null) ?? null;
+      const resolvedApp: DoctorApplicationRow | null = appRow
+        ? {
+            id: String(appRow.id),
+            user_id: String(appRow.user_id),
+            email: appRow.email ? String(appRow.email) : null,
+            full_name: String(appRow.full_name ?? ''),
+            partner_role:
+              appRow.entity_type === 'clinic' || appRow.partner_role === 'clinic'
+                ? 'clinic'
+                : 'doctor',
+            medical_reg_number: String(
+              appRow.registration_number ?? appRow.medical_reg_number ?? ''
+            ),
+            state_medical_council: String(
+              appRow.medical_council ?? appRow.state_medical_council ?? ''
+            ),
+            year_of_registration: appRow.registration_year
+              ? String(appRow.registration_year)
+              : appRow.year_of_registration
+                ? String(appRow.year_of_registration)
+                : null,
+            university: appRow.university ? String(appRow.university) : null,
+            degrees: String(appRow.qualifications ?? appRow.degrees ?? ''),
+            specialty: String(appRow.specialty ?? ''),
+            clinic_name: String(appRow.clinic_name ?? ''),
+            clinic_address: appRow.clinic_address
+              ? String(appRow.clinic_address)
+              : null,
+            city: appRow.city ? String(appRow.city) : null,
+            latitude:
+              typeof appRow.latitude === 'number' ? appRow.latitude : null,
+            longitude:
+              typeof appRow.longitude === 'number' ? appRow.longitude : null,
+            google_maps_url: appRow.google_maps_url
+              ? String(appRow.google_maps_url)
+              : null,
+            phone: appRow.phone ? String(appRow.phone) : null,
+            consultation_fee: Number(appRow.consultation_fee ?? 500),
+            timings: appRow.timings ? String(appRow.timings) : null,
+            known_for: Array.isArray(appRow.known_for)
+              ? appRow.known_for.map((item: unknown) => String(item))
+              : [],
+            degree_cert_url: appRow.degree_doc_url
+              ? String(appRow.degree_doc_url)
+              : appRow.degree_cert_url
+                ? String(appRow.degree_cert_url)
+                : null,
+            gov_id_url: appRow.gov_id_doc_url
+              ? String(appRow.gov_id_doc_url)
+              : appRow.gov_id_url
+                ? String(appRow.gov_id_url)
+                : null,
+            verification_status:
+              appRow.verification_status === 'verified' ||
+              appRow.verification_status === 'rejected'
+                ? appRow.verification_status
+                : 'pending',
+            rejection_reason: appRow.admin_notes
+              ? String(appRow.admin_notes)
+              : appRow.rejection_reason
+                ? String(appRow.rejection_reason)
+                : null,
+            current_serving_token: Number(appRow.current_serving_token ?? 1),
+            accepting_bookings:
+              typeof appRow.accepting_bookings === 'boolean'
+                ? appRow.accepting_bookings
+                : true,
+            created_at: String(
+              appRow.submitted_at ?? appRow.created_at ?? new Date().toISOString()
+            ),
+            reviewed_at: appRow.reviewed_at ? String(appRow.reviewed_at) : null,
+          }
+        : null;
       setDoctorApplication(resolvedApp);
 
       return {

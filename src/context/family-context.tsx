@@ -163,17 +163,16 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
 
-    if (!userId) {
-      setMembers(DEFAULT_FAMILY_MEMBERS);
-      setActiveMemberId('self');
-      setSeniorMode(false);
-      setSpeechLanguageState('en-IN');
-      return () => {
-        active = false;
-      };
-    }
-
     async function hydrate() {
+      if (!userId) {
+        if (!active) return;
+        setMembers(DEFAULT_FAMILY_MEMBERS);
+        setActiveMemberId('self');
+        setSeniorMode(false);
+        setSpeechLanguageState('en-IN');
+        return;
+      }
+
       const [
         storedMembers,
         storedActiveId,
@@ -313,27 +312,34 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
       .replace(/\s+/g, ' ')
       .trim();
 
-    setMembers((prev) => {
-      const next = prev.map((m) =>
-        m.id === 'self'
-          ? {
-              ...m,
-              fullName: authProfile.full_name || authProfile.email || '',
-              age: authProfile.age && authProfile.age > 0 ? authProfile.age : 0,
-              bloodGroup: authProfile.blood_group?.trim() || '',
-              chronicConditions: authProfile.chronic_conditions ?? [],
-              emergencyContactName: parsedName,
-              emergencyPhone: parsedPhone,
-            }
-          : m
-      );
-      void writeScopedJsonStore(userId, FAMILY_MEMBERS_SCOPE, next);
-      const selfMember = next.find((m) => m.id === 'self');
-      if (selfMember) {
-        void upsertMemberToSupabase(userId, selfMember);
-      }
-      return next;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      setMembers((prev) => {
+        const next = prev.map((m) =>
+          m.id === 'self'
+            ? {
+                ...m,
+                fullName: authProfile.full_name || authProfile.email || '',
+                age: authProfile.age && authProfile.age > 0 ? authProfile.age : 0,
+                bloodGroup: authProfile.blood_group?.trim() || '',
+                chronicConditions: authProfile.chronic_conditions ?? [],
+                emergencyContactName: parsedName,
+                emergencyPhone: parsedPhone,
+              }
+            : m
+        );
+        void writeScopedJsonStore(userId, FAMILY_MEMBERS_SCOPE, next);
+        const selfMember = next.find((m) => m.id === 'self');
+        if (selfMember) {
+          void upsertMemberToSupabase(userId, selfMember);
+        }
+        return next;
+      });
     });
+    return () => {
+      active = false;
+    };
   }, [authProfile, userId]);
 
   const activeMember = useMemo(

@@ -115,12 +115,9 @@ export interface AdminAuditEntry {
   timestamp: string;
 }
 
-const PATIENT_APPOINTMENTS_KEY = 'carevault_patient_appointments_v1';
 const NOTIFICATIONS_KEY = 'carevault_notifications_v1';
 const NOTIFICATION_PREFS_KEY = 'carevault_notification_prefs_v1';
 const RECENT_MEDS_KEY = 'carevault_recent_medicines_v1';
-const CONSENT_AUDIT_KEY = 'carevault_consent_audit_v1';
-const HOSPITAL_ORG_KEY = 'carevault_hospital_org_v1';
 const ADMIN_VERIFICATIONS_KEY = 'carevault_admin_verifications_v1';
 const ADMIN_AUDIT_KEY = 'carevault_admin_audit_v1';
 const CLINIC_TOKEN_STATE_KEY = 'medchoice_clinic_token_state_v1';
@@ -258,25 +255,6 @@ const DEFAULT_CLINIC_TOKEN_STATE: ClinicTokenState = {
   updatedAt: new Date().toISOString(),
 };
 
-const DEFAULT_PATIENT_APPOINTMENTS: PatientAppointmentEntry[] = [
-  {
-    id: 'apt-sample-1',
-    doctorId: 'doc-meera-nair',
-    doctorName: 'Dr. Meera Nair',
-    specialty: 'General Medicine',
-    clinicName: 'Sunrise Care Polyclinic',
-    appointmentDate: new Date().toISOString().split('T')[0],
-    timeSlot: '10:30 AM',
-    visitType: 'clinic',
-    reason: 'Routine BP & Fever Follow-up',
-    tokenNumber: 14,
-    status: 'confirmed',
-    reminderEnabled: true,
-    historyAccessGranted: true,
-    createdAt: new Date().toISOString(),
-  },
-];
-
 const DEFAULT_NOTIFICATIONS: AppNotification[] = [
   {
     id: 'notif-1',
@@ -309,63 +287,6 @@ const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
   labReportsReady: true,
   prescriptionAlerts: true,
   securityAlerts: true,
-};
-
-const DEFAULT_CONSENT_AUDIT: ConsentAuditEntry[] = [
-  {
-    id: 'aud-1',
-    actor: 'Dr. Meera Nair (Sunrise Care Polyclinic)',
-    action: 'Access granted for scheduled consultation',
-    expiryLabel: 'Expires in 24 hours',
-    timestamp: 'Today, 09:15 AM',
-  },
-  {
-    id: 'aud-2',
-    actor: 'Metropolis Diagnostic Lab',
-    action: 'CBC & HbA1c report synced with patient identity verification',
-    expiryLabel: 'Single upload event',
-    timestamp: '26 Nov 2026',
-  },
-];
-
-const DEFAULT_HOSPITAL_ORG: HospitalOrgProfile = {
-  name: 'Sunrise Care Multi-Specialty Hospital',
-  orgType: 'Hospital',
-  registrationNumber: 'KA-HOSP-2026-9914',
-  city: 'Bengaluru',
-  address: '14 Green Park Main Road, Sector 4, Bengaluru 560034',
-  phone: '+91 80 4123 7890',
-  verificationStatus: 'Pending Verification',
-  affiliatedDoctors: [
-    {
-      id: 'hd-1',
-      name: 'Dr. Meera Nair',
-      specialty: 'General Medicine',
-      schedule: 'Mon–Sat • 9:30 AM – 1:30 PM',
-      verified: true,
-    },
-    {
-      id: 'hd-2',
-      name: 'Dr. Rohan Deshmukh',
-      specialty: 'Cardiology',
-      schedule: 'Mon–Fri • 4:00 PM – 8:00 PM',
-      verified: true,
-    },
-  ],
-  staffMembers: [
-    {
-      id: 'st-1',
-      name: 'Sneha Kulkarni',
-      role: 'Front Desk Coordinator',
-      permission: 'Appointment Queue & PIN Check-in',
-    },
-    {
-      id: 'st-2',
-      name: 'Rakesh Nair',
-      role: 'Diagnostic Lab Technician',
-      permission: 'Upload Lab Reports Only',
-    },
-  ],
 };
 
 const DEFAULT_ADMIN_VERIFICATIONS: AdminVerificationEntity[] = [
@@ -744,15 +665,18 @@ export async function updatePatientAppointmentStatus(
 }
 
 export async function toggleAppointmentReminder(
-  appointmentId: string
+  appointmentId: string,
+  patientUserId?: string | null
 ): Promise<PatientAppointmentEntry[]> {
-  const current = await loadPatientAppointments();
+  const current = await loadPatientAppointments(patientUserId);
   const next = current.map((item) =>
     item.id === appointmentId
       ? { ...item, reminderEnabled: !item.reminderEnabled }
       : item
   );
-  await writeJsonStore(PATIENT_APPOINTMENTS_KEY, next);
+  if (patientUserId?.trim()) {
+    await writeScopedJsonStore(patientUserId, 'appointments', next);
+  }
   return next;
 }
 
@@ -941,15 +865,58 @@ export async function appendConsentAuditLog(
 
 /* --------------------------- Hospital / Admin --------------------------- */
 
-export async function loadHospitalOrg(): Promise<HospitalOrgProfile> {
-  return readJsonStore<HospitalOrgProfile>(
-    HOSPITAL_ORG_KEY,
-    DEFAULT_HOSPITAL_ORG
-  );
+export async function loadHospitalOrg(
+  userId?: string | null,
+  doctorApp?: DoctorApplicationRow | null
+): Promise<HospitalOrgProfile> {
+  const stored = userId?.trim()
+    ? await readScopedJsonStore<Partial<HospitalOrgProfile> | null>(
+        userId,
+        'hospital_org',
+        null
+      )
+    : null;
+
+  const baseFromApp: HospitalOrgProfile = {
+    name: doctorApp?.clinic_name?.trim() || 'Clinic / Hospital Organisation',
+    orgType: doctorApp?.partner_role === 'clinic' ? 'Hospital' : 'Clinic',
+    registrationNumber:
+      doctorApp?.medical_reg_number?.trim() || 'Pending Registration',
+    city: doctorApp?.city?.trim() || 'Not specified',
+    address: doctorApp?.clinic_address?.trim() || 'Clinic address not set',
+    phone: doctorApp?.phone?.trim() || 'Not provided',
+    verificationStatus:
+      doctorApp?.verification_status === 'verified'
+        ? 'Verified'
+        : 'Pending Verification',
+    affiliatedDoctors: Array.isArray(stored?.affiliatedDoctors)
+      ? stored.affiliatedDoctors
+      : [],
+    staffMembers: Array.isArray(stored?.staffMembers)
+      ? stored.staffMembers
+      : [],
+  };
+
+  if (stored && !doctorApp) {
+    return {
+      ...baseFromApp,
+      ...stored,
+      verificationStatus:
+        stored.verificationStatus === 'Verified'
+          ? 'Verified'
+          : 'Pending Verification',
+    };
+  }
+
+  return baseFromApp;
 }
 
-export async function saveHospitalOrg(org: HospitalOrgProfile): Promise<void> {
-  await writeJsonStore(HOSPITAL_ORG_KEY, org);
+export async function saveHospitalOrg(
+  org: HospitalOrgProfile,
+  userId?: string | null
+): Promise<void> {
+  if (!userId?.trim()) return;
+  await writeScopedJsonStore(userId, 'hospital_org', org);
 }
 
 export async function loadAdminVerifications(): Promise<

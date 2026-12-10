@@ -97,19 +97,30 @@ export default function DoctorAppointmentsScreen() {
     await refreshAuthProfile();
     const [loadedClinic, loadedQueue, loadedToken, remoteApts] =
       await Promise.all([
-        loadClinicSetup(displayName),
+        loadClinicSetup(displayName, user?.id ?? null),
         loadDoctorQueue(),
         loadClinicTokenState(doctorApplication?.id),
         loadDoctorAppointmentsFromSupabase(doctorApplication?.id),
       ]);
-    setClinicSetup(loadedClinic);
+    setClinicSetup({
+      ...loadedClinic,
+      acceptingBookings:
+        typeof doctorApplication?.accepting_bookings === 'boolean'
+          ? doctorApplication.accepting_bookings
+          : loadedClinic.acceptingBookings,
+    });
     setQueue(loadedQueue);
     setLiveAppointments(remoteApts);
     setReportsCount(0);
     setAllergyAlertsCount(0);
     setTokenState(loadedToken);
     setSetupLoaded(true);
-  }, [displayName, doctorApplication?.id, refreshAuthProfile]);
+  }, [
+    displayName,
+    doctorApplication,
+    refreshAuthProfile,
+    user,
+  ]);
 
   useFocusEffect(
     useCallback(() => {
@@ -137,7 +148,7 @@ export default function DoctorAppointmentsScreen() {
       return () => {
         void supabase.removeChannel(channel);
       };
-    }, [doctorApplication?.id, refreshDoctorDashboard])
+    }, [doctorApplication, refreshDoctorDashboard])
   );
 
   async function handleCallNextToken() {
@@ -185,10 +196,30 @@ export default function DoctorAppointmentsScreen() {
     });
   }
 
-  function handleToggleAcceptingBookings(nextValue: boolean) {
+  async function handleToggleAcceptingBookings(nextValue: boolean) {
+    const previous = clinicSetup.acceptingBookings;
     const updated = { ...clinicSetup, acceptingBookings: nextValue };
     setClinicSetup(updated);
-    void saveClinicSetup(updated);
+    await saveClinicSetup(updated, user?.id ?? null);
+
+    if (isSupabaseConfigured && user?.id) {
+      const { error } = await supabase
+        .from('doctor_applications')
+        .update({ accepting_bookings: nextValue })
+        .eq('user_id', user.id);
+
+      if (error) {
+        const reverted = { ...clinicSetup, acceptingBookings: previous };
+        setClinicSetup(reverted);
+        await saveClinicSetup(reverted, user?.id ?? null);
+        Alert.alert(
+          'Booking Status Sync Failed',
+          error.message || 'Unable to update live booking availability right now.'
+        );
+        return;
+      }
+      await refreshAuthProfile();
+    }
   }
 
   async function handleAssistPatient(

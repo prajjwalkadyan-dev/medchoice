@@ -33,7 +33,6 @@ import {
   THEME_COLORS,
 } from '@/components/carevault-ui';
 import { useAuth } from '@/context/auth-context';
-import { loadPatientAppointments } from '@/lib/ecosystem-store';
 import {
   attachPrescriptionFiles,
   generatePrescriptionVerificationId,

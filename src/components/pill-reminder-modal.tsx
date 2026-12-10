@@ -1,4 +1,4 @@
-import { AlarmClock, CheckCircle2, Trash2, Utensils, X } from 'lucide-react-native';
+import { AlarmClock, AlertTriangle, CheckCircle2, Pencil, Trash2, Utensils, X } from 'lucide-react-native';
 import React, { useEffect, useState } from 'react';
 import {
   Alert,
@@ -24,6 +24,7 @@ import {
   type PillTimeOfDay,
   removePillReminder,
   savePillReminder,
+  updatePillReminder,
 } from '@/lib/pill-reminders';
 
 interface PillReminderModalProps {
@@ -51,21 +52,35 @@ export function PillReminderModal({
   const { activeMember, activeMemberId, seniorMode } = useFamily();
   const userId = user?.id ?? null;
 
+  const [editingReminderId, setEditingReminderId] = useState<string | null>(null);
   const [selectedTimes, setSelectedTimes] = useState<PillTimeOfDay[]>([
     'Morning',
   ]);
   const [foodTiming, setFoodTiming] = useState<FoodTiming>('After Food');
   const [reminders, setReminders] = useState<PillReminder[]>([]);
-  const [savedBanner, setSavedBanner] = useState(false);
+  const [savedBanner, setSavedBanner] = useState<{
+    message: string;
+    osScheduled: boolean;
+  } | null>(null);
 
   useEffect(() => {
     if (!visible) return;
-    setSavedBanner(false);
-    void loadPillReminders(activeMemberId, userId).then(setReminders);
+    let active = true;
+    void loadPillReminders(activeMemberId, userId).then((loaded) => {
+      if (!active) return;
+      setSavedBanner(null);
+      setEditingReminderId(null);
+      setSelectedTimes(['Morning']);
+      setFoodTiming('After Food');
+      setReminders(loaded);
+    });
+    return () => {
+      active = false;
+    };
   }, [visible, activeMemberId, userId]);
 
   function toggleTime(t: PillTimeOfDay) {
-    setSavedBanner(false);
+    setSavedBanner(null);
     setSelectedTimes((prev) =>
       prev.includes(t) ? prev.filter((item) => item !== t) : [...prev, t]
     );
@@ -80,20 +95,49 @@ export function PillReminderModal({
       return;
     }
 
-    const updated = await savePillReminder(
-      {
-        medicineName,
-        timesOfDay: selectedTimes,
-        foodTiming,
-      },
-      activeMemberId,
-      userId
-    );
-    setReminders(updated);
-    setSavedBanner(true);
+    const result = editingReminderId
+      ? await updatePillReminder(
+          editingReminderId,
+          {
+            medicineName,
+            timesOfDay: selectedTimes,
+            foodTiming,
+          },
+          activeMemberId,
+          userId
+        )
+      : await savePillReminder(
+          {
+            medicineName,
+            timesOfDay: selectedTimes,
+            foodTiming,
+          },
+          activeMemberId,
+          userId
+        );
+
+    setReminders(result.reminders);
+    setEditingReminderId(null);
+    setSavedBanner({
+      osScheduled: result.osNotificationsScheduled,
+      message: result.osNotificationsScheduled
+        ? `Daily alarm scheduled on this device for ${activeMember.label}!`
+        : result.error ||
+          `Saved locally for ${activeMember.label}, but device notifications are blocked or unsupported.`,
+    });
+  }
+
+  function handleStartEdit(rem: PillReminder) {
+    setEditingReminderId(rem.id);
+    setSelectedTimes(rem.timesOfDay);
+    setFoodTiming(rem.foodTiming);
+    setSavedBanner(null);
   }
 
   async function handleDelete(id: string) {
+    if (editingReminderId === id) {
+      setEditingReminderId(null);
+    }
     const updated = await removePillReminder(id, activeMemberId, userId);
     setReminders(updated);
   }
@@ -173,7 +217,7 @@ export function PillReminderModal({
                     key={option}
                     onPress={() => {
                       setFoodTiming(option);
-                      setSavedBanner(false);
+                      setSavedBanner(null);
                     }}
                     className={`flex-1 min-h-[54px] rounded-xl border-2 flex-row items-center justify-center gap-2 ${
                       active
@@ -198,18 +242,49 @@ export function PillReminderModal({
             </View>
 
             {savedBanner ? (
-              <View className="bg-mint border border-primary-border rounded-xl p-3 flex-row items-center gap-2">
-                <CheckCircle2 size={20} color={THEME_COLORS.primaryDark} />
-                <Text className="text-base font-bold text-primary-dark flex-1">
-                  Reminder saved for {activeMember.label}!
+              <View
+                className={`rounded-xl p-3 flex-row items-center gap-2 border ${
+                  savedBanner.osScheduled
+                    ? 'bg-mint border-primary-border'
+                    : 'bg-soft-orange-bg border-soft-orange-border'
+                }`}
+              >
+                {savedBanner.osScheduled ? (
+                  <CheckCircle2 size={20} color={THEME_COLORS.primaryDark} />
+                ) : (
+                  <AlertTriangle size={20} color={THEME_COLORS.softOrangeText} />
+                )}
+                <Text
+                  className={`text-base font-bold flex-1 ${
+                    savedBanner.osScheduled
+                      ? 'text-primary-dark'
+                      : 'text-soft-orange-text'
+                  }`}
+                >
+                  {savedBanner.message}
                 </Text>
               </View>
             ) : null}
 
             <PrimaryButton
-              label="Save Daily Pill Reminder"
+              label={
+                editingReminderId
+                  ? 'Update Daily Pill Reminder'
+                  : 'Save Daily Pill Reminder'
+              }
               onPress={() => void handleSave()}
             />
+            {editingReminderId ? (
+              <PrimaryButton
+                label="Cancel Edit"
+                variant="outline"
+                onPress={() => {
+                  setEditingReminderId(null);
+                  setSelectedTimes(['Morning']);
+                  setFoodTiming('After Food');
+                }}
+              />
+            ) : null}
           </SurfaceCard>
 
           {/* Saved Reminders for Active Member */}
@@ -230,13 +305,28 @@ export function PillReminderModal({
                     <Text className="text-base text-primary-dark">
                       {rem.timesOfDay.join(' • ')} ({rem.foodTiming})
                     </Text>
+                    <Text className="text-xs text-slate-500 mt-0.5">
+                      {rem.osNotificationsScheduled
+                        ? 'Device notification alarm active'
+                        : 'Saved locally only (device notification permission needed)'}
+                    </Text>
                   </View>
-                  <Pressable
-                    onPress={() => void handleDelete(rem.id)}
-                    className="w-10 h-10 rounded-full bg-allergy-bg items-center justify-center"
-                  >
-                    <Trash2 size={17} color={THEME_COLORS.warningText} />
-                  </Pressable>
+                  <View className="flex-row items-center gap-1.5">
+                    <Pressable
+                      onPress={() => handleStartEdit(rem)}
+                      accessibilityLabel="Edit pill reminder"
+                      className="w-10 h-10 rounded-full bg-mint items-center justify-center"
+                    >
+                      <Pencil size={16} color={THEME_COLORS.primaryDark} />
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void handleDelete(rem.id)}
+                      accessibilityLabel="Delete pill reminder"
+                      className="w-10 h-10 rounded-full bg-allergy-bg items-center justify-center"
+                    >
+                      <Trash2 size={17} color={THEME_COLORS.warningText} />
+                    </Pressable>
+                  </View>
                 </View>
               ))}
             </SurfaceCard>

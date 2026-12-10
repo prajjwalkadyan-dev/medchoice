@@ -168,6 +168,11 @@ export default function DoctorDetailScreen() {
     void Linking.openURL(`tel:${doctor.phone}`);
   }
 
+  const selectedDateLabel = useMemo(() => {
+    const found = dateOptions.find((d) => d.iso === selectedDateIso);
+    return found ? `${found.title} (${found.subtitle})` : selectedDateIso;
+  }, [dateOptions, selectedDateIso]);
+
   async function handleConfirmAppointment() {
     if (!doctor || !selectedDateIso || !selectedSlot) return;
     setSlotTakenError(null);
@@ -264,11 +269,6 @@ export default function DoctorDetailScreen() {
     setSubmitting(false);
     setConfirmedAppointment(created);
   }
-
-  const selectedDateLabel = useMemo(() => {
-    const found = dateOptions.find((d) => d.iso === selectedDateIso);
-    return found ? `${found.title} (${found.subtitle})` : selectedDateIso;
-  }, [dateOptions, selectedDateIso]);
 
   return (
     <SafeAreaView edges={['top', 'bottom']} className="flex-1 bg-canvas">

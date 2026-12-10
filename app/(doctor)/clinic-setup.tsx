@@ -25,7 +25,6 @@ import {
   FormField,
   PrimaryButton,
   ScreenContainer,
-  StatusBadge,
   SurfaceCard,
   THEME_COLORS,
 } from '@/components/carevault-ui';
@@ -72,7 +71,7 @@ export default function DoctorClinicSetupScreen() {
 
       async function load() {
         await refreshAuthProfile();
-        const loaded = await loadClinicSetup(displayName);
+        const loaded = await loadClinicSetup(displayName, user?.id ?? null);
         if (!active) return;
 
         if (doctorApplication) {
@@ -113,7 +112,7 @@ export default function DoctorClinicSetupScreen() {
       return () => {
         active = false;
       };
-    }, [displayName, doctorApplication, refreshAuthProfile])
+    }, [displayName, doctorApplication, refreshAuthProfile, user?.id])
   );
 
   function updateField<K extends keyof ClinicSetupProfile>(
@@ -194,7 +193,7 @@ export default function DoctorClinicSetupScreen() {
 
     setSaving(true);
     try {
-      await saveClinicSetup(form);
+      await saveClinicSetup(form, user?.id ?? null);
 
       if (isSupabaseConfigured && user?.id) {
         const { error } = await supabase
@@ -208,7 +207,7 @@ export default function DoctorClinicSetupScreen() {
             longitude,
             google_maps_url: googleMapsUrl.trim() || null,
             specialty: form.specialty.trim(),
-            degrees: form.degrees.trim(),
+            qualifications: form.degrees.trim(),
             known_for: form.famousFor,
             phone: form.phone.trim(),
             timings: form.timings.trim(),
