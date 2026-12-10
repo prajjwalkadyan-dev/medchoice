@@ -2,6 +2,8 @@ import { readJsonStore, writeJsonStore } from '@/lib/local-store';
 
 export interface DoctorQueueAppointment {
   id: string;
+  patientUserId?: string | null;
+  familyMemberSlug?: string;
   patientName: string;
   age: number;
   gender: 'Male' | 'Female' | 'Other';

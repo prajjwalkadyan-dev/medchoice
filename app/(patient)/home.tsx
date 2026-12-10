@@ -495,7 +495,7 @@ export default function PatientHomeScreen() {
                   {liveCall.doctorName} is in the video room — Join Now
                 </Text>
                 <Text className="text-base font-medium text-primary-dark">
-                  Tap to enter encrypted 1-on-1 video call
+                  Tap to enter video consultation room
                 </Text>
               </View>
             </View>

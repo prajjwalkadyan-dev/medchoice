@@ -25,19 +25,27 @@ async function deleteStoragePrefix(
   bucket: string,
   prefix: string
 ): Promise<void> {
-  try {
-    const { data: items } = await serviceAdmin.storage
-      .from(bucket)
-      .list(prefix, { limit: 1000 });
+  let offset = 0;
+  const pageSize = 100;
 
-    if (!Array.isArray(items) || items.length === 0) return;
+  while (true) {
+    const { data: items, error: listErr } = await serviceAdmin.storage
+      .from(bucket)
+      .list(prefix, { limit: pageSize, offset });
+
+    if (listErr) {
+      // Bucket may not exist in older projects; ignore only missing bucket errors
+      if (/not found/i.test(listErr.message)) return;
+      throw new Error(`Storage list failed (${bucket}/${prefix}): ${listErr.message}`);
+    }
+
+    if (!Array.isArray(items) || items.length === 0) break;
 
     const filesToDelete: string[] = [];
     for (const item of items) {
       if (!item.name) continue;
       const fullPath = `${prefix}/${item.name}`;
       if (item.id === null) {
-        // Subfolder (e.g. {userId}/{familyMemberId})
         await deleteStoragePrefix(serviceAdmin, bucket, fullPath);
       } else {
         filesToDelete.push(fullPath);
@@ -45,10 +53,18 @@ async function deleteStoragePrefix(
     }
 
     if (filesToDelete.length > 0) {
-      await serviceAdmin.storage.from(bucket).remove(filesToDelete);
+      const { error: removeErr } = await serviceAdmin.storage
+        .from(bucket)
+        .remove(filesToDelete);
+      if (removeErr) {
+        throw new Error(
+          `Storage remove failed (${bucket}/${prefix}): ${removeErr.message}`
+        );
+      }
     }
-  } catch {
-    // Ignore missing buckets or already-empty folders
+
+    if (items.length < pageSize) break;
+    offset += pageSize;
   }
 }
 
@@ -59,6 +75,19 @@ Deno.serve(async (req: Request) => {
 
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, 405);
+  }
+
+  let body: { confirm?: unknown } = {};
+  try {
+    body = (await req.json()) as { confirm?: unknown };
+  } catch {
+    return jsonResponse({ error: 'Confirmation body { confirm: true } is required.' }, 400);
+  }
+  if (body?.confirm !== true) {
+    return jsonResponse(
+      { error: 'Explicit confirmation { confirm: true } is required to delete your account.' },
+      400
+    );
   }
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
@@ -96,8 +125,20 @@ Deno.serve(async (req: Request) => {
   const serviceAdmin = createClient(supabaseUrl, serviceRoleKey);
   const uid = user.id;
 
+  const assertNoDbError = (step: string, err: { message: string } | null) => {
+    if (err) throw new Error(`${step}: ${err.message}`);
+  };
+
   try {
-    // 1. Delete all private storage files owned by this user
+    // 0. Lookup user's doctor_applications id if they registered as a partner
+    const { data: docApps, error: docLookupErr } = await serviceAdmin
+      .from('doctor_applications')
+      .select('id')
+      .eq('user_id', uid);
+    assertNoDbError('doctor_applications lookup', docLookupErr);
+    const doctorAppIds = (docApps ?? []).map((d) => String(d.id));
+
+    // 1. Delete all private storage files belonging directly to this user
     await Promise.all([
       deleteStoragePrefix(serviceAdmin, 'medical-records', uid),
       deleteStoragePrefix(serviceAdmin, 'health-records', uid),
@@ -105,58 +146,99 @@ Deno.serve(async (req: Request) => {
       deleteStoragePrefix(serviceAdmin, 'doctor-credentials', uid),
     ]);
 
-    // 2. Delete database records belonging to the user
-    await serviceAdmin
+    // 2. Delete user-owned session & personal clinical records
+    const { error: pinErr } = await serviceAdmin
       .from('doctor_pin_sessions')
       .delete()
-      .or(`patient_id.eq.${uid},doctor_user_id.eq.${uid}`);
+      .or(`patient_id.eq.${uid},doctor_user_id.eq.${uid},scoped_doctor_id.eq.${uid}`);
+    assertNoDbError('doctor_pin_sessions delete', pinErr);
 
-    await serviceAdmin
+    const { error: attemptErr } = await serviceAdmin
+      .from('pin_redemption_attempts')
+      .delete()
+      .eq('doctor_user_id', uid);
+    assertNoDbError('pin_redemption_attempts delete', attemptErr);
+
+    const { error: consentErr } = await serviceAdmin
       .from('consent_permissions')
       .delete()
       .or(`patient_id.eq.${uid},doctor_id.eq.${uid}`);
+    assertNoDbError('consent_permissions delete', consentErr);
 
-    await serviceAdmin
+    const { error: aiLimitErr } = await serviceAdmin
+      .from('ai_rate_limits')
+      .delete()
+      .eq('user_id', uid);
+    assertNoDbError('ai_rate_limits delete', aiLimitErr);
+
+    const aptFilter = [
+      `patient_id.eq.${uid}`,
+      `patient_user_id.eq.${uid}`,
+      `doctor_id.eq.${uid}`,
+      ...doctorAppIds.map((id) => `doctor_application_id.eq.${id}`),
+    ].join(',');
+    const { error: aptErr } = await serviceAdmin
       .from('appointments')
       .delete()
-      .or(`patient_id.eq.${uid},patient_user_id.eq.${uid},doctor_id.eq.${uid}`);
+      .or(aptFilter);
+    assertNoDbError('appointments delete', aptErr);
 
-    await serviceAdmin
+    // 3. Delete prescriptions owned by this patient ONLY; anonymize doctor FK when a doctor leaves
+    //    so other patients' historical prescriptions are never destroyed.
+    const { error: rxPatientDelErr } = await serviceAdmin
       .from('prescriptions')
       .delete()
-      .or(`patient_id.eq.${uid},patient_user_id.eq.${uid},doctor_id.eq.${uid}`);
+      .or(`patient_id.eq.${uid},patient_user_id.eq.${uid}`);
+    assertNoDbError('patient prescriptions delete', rxPatientDelErr);
 
-    await serviceAdmin
+    const { error: rxDocDetachErr } = await serviceAdmin
+      .from('prescriptions')
+      .update({
+        doctor_id: null,
+        doctor_user_id: null,
+        doctor_application_id: null,
+        doctor_name: 'Deleted Doctor Account',
+      })
+      .or(`doctor_id.eq.${uid},doctor_user_id.eq.${uid}`);
+    assertNoDbError('doctor prescriptions anonymize', rxDocDetachErr);
+
+    const { error: docsErr } = await serviceAdmin
       .from('health_documents')
       .delete()
       .eq('patient_id', uid);
+    assertNoDbError('health_documents delete', docsErr);
 
-    await serviceAdmin
+    const { error: histErr } = await serviceAdmin
       .from('medical_history')
       .delete()
       .eq('patient_id', uid);
+    assertNoDbError('medical_history delete', histErr);
 
-    await serviceAdmin
+    const { error: vitalsErr } = await serviceAdmin
       .from('patient_vitals')
       .delete()
       .eq('patient_id', uid);
+    assertNoDbError('patient_vitals delete', vitalsErr);
 
-    await serviceAdmin
+    const { error: famErr } = await serviceAdmin
       .from('family_members')
       .delete()
       .eq('user_id', uid);
+    assertNoDbError('family_members delete', famErr);
 
-    await serviceAdmin
+    const { error: docAppErr } = await serviceAdmin
       .from('doctor_applications')
       .delete()
       .eq('user_id', uid);
+    assertNoDbError('doctor_applications delete', docAppErr);
 
-    await serviceAdmin
+    const { error: profErr } = await serviceAdmin
       .from('profiles')
       .delete()
       .eq('id', uid);
+    assertNoDbError('profiles delete', profErr);
 
-    // 3. Delete Supabase Auth identity permanently
+    // 4. Delete Supabase Auth identity permanently
     const { error: deleteUserErr } = await serviceAdmin.auth.admin.deleteUser(
       uid
     );

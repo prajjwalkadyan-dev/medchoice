@@ -259,8 +259,10 @@ export default function PatientAppointmentsScreen() {
               ) : null}
             </View>
 
-            {/* Live 1-on-1 Video Consultation Card */}
-            {apt.status === 'confirmed' && apt.visitType === 'video' ? (
+            {/* Video Consultation Card */}
+            {apt.status === 'confirmed' &&
+            apt.visitType === 'video' &&
+            apt.videoCallStatus !== 'ended' ? (
               <View
                 className={`rounded-xl p-3.5 gap-2.5 border ${
                   apt.videoCallStatus === 'doctor_joined'
@@ -273,7 +275,7 @@ export default function PatientAppointmentsScreen() {
                   <Text className="text-base font-extrabold text-navy flex-1">
                     {apt.videoCallStatus === 'doctor_joined'
                       ? `${apt.doctorName} is in the video room — Join Now`
-                      : 'Encrypted 1-on-1 Video Room Ready'}
+                      : 'Video Consultation Room Ready'}
                   </Text>
                 </View>
                 <PrimaryButton

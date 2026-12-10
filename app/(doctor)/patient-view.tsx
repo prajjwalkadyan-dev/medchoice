@@ -56,14 +56,9 @@ import {
 import {
   DEFAULT_PATIENT_VITALS,
   doctorFetchConsentedRecords,
-  fetchHealthDocuments,
-  fetchMedicalHistory,
   formatReadableDate,
   generatePrescriptionVerificationId,
   type HealthDocument,
-  loadOrCreateLockerPin,
-  loadPatientProfile,
-  loadPatientVitals,
   type MedicalHistoryEntry,
   type PatientVitals,
   redeemDoctorPinSession,
@@ -107,7 +102,6 @@ export default function DoctorPatientViewScreen() {
   const [vitals, setVitals] = useState<PatientVitals>(DEFAULT_PATIENT_VITALS);
   const [historyItems, setHistoryItems] = useState<MedicalHistoryEntry[]>([]);
   const [documents, setDocuments] = useState<HealthDocument[]>([]);
-  const [activeLockerPin, setActiveLockerPin] = useState('');
   const [pinEntry, setPinEntry] = useState('');
 
   const [lockerSubTab, setLockerSubTab] = useState<'history' | 'reports'>(
@@ -138,24 +132,10 @@ export default function DoctorPatientViewScreen() {
   const rxSlipRef = useRef<React.ComponentRef<typeof View> | null>(null);
 
   const loadAllSharedData = useCallback(async () => {
-    const [
-      loadedClinic,
-      loadedQueue,
-      activeId,
-      patientProfile,
-      loadedVitals,
-      history,
-      docs,
-      lockerPin,
-    ] = await Promise.all([
+    const [loadedClinic, loadedQueue, activeId] = await Promise.all([
       loadClinicSetup(displayName),
       loadDoctorQueue(),
       getActiveQueuePatientId(),
-      loadPatientProfile(null, 'self', user?.id ?? null),
-      loadPatientVitals(),
-      fetchMedicalHistory(null),
-      fetchHealthDocuments(null),
-      loadOrCreateLockerPin('self', user?.id ?? null),
     ]);
 
     const currentPatient =
@@ -165,14 +145,33 @@ export default function DoctorPatientViewScreen() {
     setSetupLoaded(true);
     setQueue(loadedQueue);
     setSelectedPatient(currentPatient);
-    setAllergies(
-      currentPatient.allergiesOverride ?? patientProfile.allergies
-    );
-    setVitals(loadedVitals);
-    setHistoryItems(history);
-    setDocuments(docs);
-    setActiveLockerPin(lockerPin);
-  }, [displayName, user?.id]);
+
+    const targetPatientUid =
+      currentPatient.patientUserId ||
+      (/^[0-9a-f-]{36}$/i.test(currentPatient.id) ? currentPatient.id : null);
+    const targetMemberSlug = currentPatient.familyMemberSlug || 'self';
+
+    if (targetPatientUid && currentPatient.historyShared) {
+      const consented = await doctorFetchConsentedRecords(
+        targetPatientUid,
+        targetMemberSlug
+      );
+      if (consented.ok) {
+        setAllergies(
+          consented.allergies ?? currentPatient.allergiesOverride ?? []
+        );
+        if (consented.vitals) setVitals(consented.vitals);
+        setHistoryItems(consented.history);
+        setDocuments(consented.documents);
+        return;
+      }
+    }
+
+    setAllergies(currentPatient.allergiesOverride ?? []);
+    setVitals(DEFAULT_PATIENT_VITALS);
+    setHistoryItems([]);
+    setDocuments([]);
+  }, [displayName]);
 
   useFocusEffect(
     useCallback(() => {
@@ -228,7 +227,11 @@ export default function DoctorPatientViewScreen() {
       return;
     }
 
-    const consented = await doctorFetchConsentedRecords(redeemRes.patientId);
+    const memberSlug = redeemRes.familyMemberSlug || 'self';
+    const consented = await doctorFetchConsentedRecords(
+      redeemRes.patientId,
+      memberSlug
+    );
     if (consented.ok) {
       setHistoryItems(consented.history);
       setDocuments(consented.documents);
@@ -239,6 +242,8 @@ export default function DoctorPatientViewScreen() {
     const updatedPatient: DoctorQueueAppointment = {
       ...selectedPatient,
       id: redeemRes.patientId,
+      patientUserId: redeemRes.patientId,
+      familyMemberSlug: memberSlug,
       patientName: consented.patientName || redeemRes.patientName || selectedPatient.patientName,
       bloodGroup: consented.bloodGroup || redeemRes.bloodGroup || selectedPatient.bloodGroup,
       age: consented.age ?? redeemRes.age ?? selectedPatient.age,
@@ -347,11 +352,18 @@ export default function DoctorPatientViewScreen() {
           : null,
     };
 
+    const targetPatientUid =
+      selectedPatient.patientUserId ||
+      (/^[0-9a-f-]{36}$/i.test(selectedPatient.id)
+        ? selectedPatient.id
+        : null);
+    const targetMemberSlug = selectedPatient.familyMemberSlug || 'self';
+
     await new Promise((resolve) => setTimeout(resolve, 60));
     const uploaded = await generateAndUploadPrescriptionFiles({
       data: slipData,
       viewRef: rxSlipRef,
-      patientId: selectedPatient.id,
+      patientId: targetPatientUid || selectedPatient.id,
     });
 
     const { rxDocument } = await saveDoctorPrescriptionToLocker({
@@ -360,6 +372,8 @@ export default function DoctorPatientViewScreen() {
       doctorRegNumber: activeRegNo,
       doctorUserId: user?.id ?? null,
       doctorApplicationId: doctorApplication?.id ?? null,
+      patientUserId: targetPatientUid,
+      memberId: targetMemberSlug,
       patientName: selectedPatient.patientName,
       clinicName: activeClinicName,
       diagnosis: diagnosis.trim(),
@@ -505,13 +519,6 @@ export default function DoctorPatientViewScreen() {
                 </Text>
               </Pressable>
             </View>
-            {activeLockerPin ? (
-              <Pressable onPress={() => setPinEntry(activeLockerPin)}>
-                <Text className="text-base font-medium text-amber-800 underline">
-                  Test PIN: {activeLockerPin} (tap to fill)
-                </Text>
-              </Pressable>
-            ) : null}
           </View>
         ) : (
           <>

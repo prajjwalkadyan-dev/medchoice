@@ -52,6 +52,7 @@ import {
   type DocumentCategory,
   formatReadableDate,
   type HealthDocument,
+  isDocumentVerifiedDoctorRx,
   recordSupabaseAuditLog,
   resolveSignedStorageUrl,
 } from '@/lib/health-locker';
@@ -117,13 +118,13 @@ export function ShareAccessModal({
             </View>
 
             <Text className="text-4xl font-bold text-white tracking-[8px] my-1">
-              {accessPin || 'REVOKED'}
+              {accessPin || 'GENERATE PIN'}
             </Text>
 
             <Text className="text-base text-slate-200 text-center leading-6 px-2">
               {accessPin
-                ? 'Share this temporary 6-digit PIN (valid 2 hrs, single doctor) at the clinic reception or with your doctor.'
-                : 'Your previous Doctor PIN and active clinic consent grants have been revoked.'}
+                ? 'Share this single-use 6-digit PIN (valid 2 hrs for this family member only) directly with your verified doctor.'
+                : 'PINs are never stored in plain text. Tap Generate New PIN to create a single-use code when your doctor is ready.'}
             </Text>
 
             <View className="flex-row flex-wrap gap-2 justify-center mt-1">
@@ -632,24 +633,25 @@ export function DocumentViewerModal({
     targetDoc: HealthDocument,
     lang: 'en-IN' | 'hi-IN'
   ) {
+    if (!isDocumentVerifiedDoctorRx(targetDoc)) {
+      setRxExplanation({
+        ok: false,
+        overview: '',
+        medicinePointers: [],
+        followUpNote: '',
+        disclaimer:
+          'Only prescriptions verified by an authorized doctor in our registry can receive clinical medicine explanations.',
+        usedGemini: false,
+        error:
+          'This document is not backend-verified by a registered doctor, so automated prescription explanation is blocked for safety.',
+      });
+      return;
+    }
+
     setExplainingRx(true);
     try {
-      const items =
-        targetDoc.prescribedItems && targetDoc.prescribedItems.length > 0
-          ? targetDoc.prescribedItems
-          : [
-              {
-                name: targetDoc.title,
-                dosage: targetDoc.summaryText.split('\n')[0] || 'As prescribed',
-              },
-            ];
       const res = await explainPrescriptionInSimpleLanguage(
-        {
-          diagnosis: targetDoc.diagnosisText || targetDoc.title,
-          doctorName: targetDoc.doctorName,
-          medicines: items,
-          advice: targetDoc.adviceText,
-        },
+        { prescriptionId: targetDoc.id },
         lang
       );
       setRxExplanation(res);
@@ -1000,41 +1002,56 @@ export function DocumentViewerModal({
                 />
 
                 {rxExplanation ? (
-                  <View className="gap-3">
-                    <View className="bg-mint border border-primary-border rounded-xl p-3.5 gap-1">
-                      <Text className="text-base font-bold text-navy">
-                        {rxExplanation.usedGemini
-                          ? 'MEDCHOICE Medication Guide'
-                          : 'Plain-Language Rx Summary'}
-                      </Text>
-                      <Text className="text-base text-ink leading-6">
-                        {rxExplanation.overview}
-                      </Text>
-                    </View>
-
-                    {rxExplanation.medicinePointers.map((mp, idx) => (
-                      <View
-                        key={`mp-${idx}`}
-                        className="bg-canvas border border-surface-border rounded-xl p-3 gap-1"
-                      >
+                  rxExplanation.ok ? (
+                    <View className="gap-3">
+                      <View className="bg-mint border border-primary-border rounded-xl p-3.5 gap-1">
                         <Text className="text-base font-bold text-navy">
-                          {mp.name}
+                          MEDCHOICE Verified Rx Guide
                         </Text>
                         <Text className="text-base text-ink leading-6">
-                          {mp.plainMeaning}
-                        </Text>
-                        <Text className="text-base font-semibold text-primary-dark">
-                          {mp.timingTip}
+                          {rxExplanation.overview}
                         </Text>
                       </View>
-                    ))}
 
-                    <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl p-3">
-                      <Text className="text-base font-medium text-soft-orange-text leading-6">
-                        {rxExplanation.followUpNote}
+                      {rxExplanation.medicinePointers.map((mp, idx) => (
+                        <View
+                          key={`mp-${idx}`}
+                          className="bg-canvas border border-surface-border rounded-xl p-3 gap-1"
+                        >
+                          <Text className="text-base font-bold text-navy">
+                            {mp.name}
+                          </Text>
+                          <Text className="text-base text-ink leading-6">
+                            {mp.plainMeaning}
+                          </Text>
+                          <Text className="text-base font-semibold text-primary-dark">
+                            {mp.timingTip}
+                          </Text>
+                        </View>
+                      ))}
+
+                      {rxExplanation.followUpNote ? (
+                        <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl p-3">
+                          <Text className="text-base font-medium text-soft-orange-text leading-6">
+                            {rxExplanation.followUpNote}
+                          </Text>
+                        </View>
+                      ) : null}
+
+                      <Text className="text-xs text-slate-500">
+                        {rxExplanation.disclaimer}
                       </Text>
                     </View>
-                  </View>
+                  ) : (
+                    <View className="bg-allergy-bg border border-allergy-border rounded-xl p-3 gap-1">
+                      <Text className="text-base font-bold text-allergy-text">
+                        Explanation Blocked / Unavailable
+                      </Text>
+                      <Text className="text-sm text-allergy-text leading-5">
+                        {rxExplanation.error || rxExplanation.disclaimer}
+                      </Text>
+                    </View>
+                  )
                 ) : null}
               </SurfaceCard>
             </>

@@ -84,7 +84,7 @@ import {
   isDocumentVerifiedDoctorRx,
   loadBookedDoctorAccess,
   loadLockerPinDetails,
-  loadOrCreateLockerPin,
+  createMemberDoctorPin,
   loadPatientVitals,
   type MedicalHistoryEntry,
   type PatientVitals,
@@ -264,6 +264,7 @@ export default function PatientLockerScreen() {
   const [compareDocBId, setCompareDocBId] = useState<string | null>(null);
 
   const [accessPin, setAccessPin] = useState('');
+  const [hasActivePinSession, setHasActivePinSession] = useState(false);
   const [pinExpiresAt, setPinExpiresAt] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [shareModalVisible, setShareModalVisible] = useState(false);
@@ -301,10 +302,10 @@ export default function PatientLockerScreen() {
   }
 
   useEffect(() => {
-    if (!accessPin) return;
+    if (!hasActivePinSession && !accessPin) return;
     const timer = setInterval(() => setNowMs(Date.now()), 30000);
     return () => clearInterval(timer);
-  }, [accessPin]);
+  }, [hasActivePinSession, accessPin]);
 
   useFocusEffect(
     useCallback(() => {
@@ -317,6 +318,7 @@ export default function PatientLockerScreen() {
           setDocuments([]);
           setBookedDoctors([]);
           setAccessPin('');
+          setHasActivePinSession(false);
           setPinExpiresAt(null);
           setVitals(EMPTY_PATIENT_VITALS);
           setAuditLogs([]);
@@ -337,7 +339,8 @@ export default function PatientLockerScreen() {
         setHistoryItems(history);
         setDocuments(docs);
         setBookedDoctors(doctors);
-        setAccessPin(pinMeta.pin);
+        setAccessPin('');
+        setHasActivePinSession(pinMeta.hasActivePin);
         setPinExpiresAt(pinMeta.expiresAt);
         setVitals(loadedVitals);
         setAuditLogs(logs);
@@ -809,27 +812,28 @@ export default function PatientLockerScreen() {
 
         <Pressable
           onPress={() => {
-            const openShareModal = () => {
-              const effectivePin = accessPin || generateOneTimePin();
-              if (!accessPin) setAccessPin(effectivePin);
-              setShareModalVisible(true);
-              void saveLockerPin(effectivePin, activeMemberId, patientId).then(
-                (exp) => {
-                  if (exp) setPinExpiresAt(exp);
-                }
+            const openShareModal = async () => {
+              const created = await createMemberDoctorPin(
+                activeMemberId,
+                patientId
               );
-              void recordSupabaseAuditLog({
-                userId: patientId,
-                recordId: 'doctor-pin',
-                action: 'doctor_pin_share',
-                actorId: patientId,
-                metadata: { pinMasked: `****${effectivePin.slice(-2)}` },
-              });
+              if (!created.ok || !created.pin) {
+                Alert.alert(
+                  'Cannot Generate PIN',
+                  created.error ||
+                    'Backend connection and member consent are required to issue a Doctor PIN.'
+                );
+                return;
+              }
+              setAccessPin(created.pin);
+              setHasActivePinSession(true);
+              setPinExpiresAt(created.expiresAt);
+              setShareModalVisible(true);
               void appendConsentAuditLog(
                 {
                   actor: activeMember.fullName || activeMember.label,
-                  action: 'Opened 6-digit Doctor Access PIN',
-                  expiryLabel: 'Temporary visit PIN active (2 hrs)',
+                  action: `Issued single-use 6-digit Doctor PIN (${activeMember.label})`,
+                  expiryLabel: 'Single-use session active (2 hrs)',
                 },
                 patientId
               ).then(setAuditLogs);
@@ -841,7 +845,7 @@ export default function PatientLockerScreen() {
             ) {
               Alert.alert(
                 'Enable Doctor PIN Sharing?',
-                `Doctor PIN sharing is currently OFF for ${activeMember.label}. Confirm consent to share ${activeMember.label}'s records via a 6-digit PIN.`,
+                `Doctor PIN sharing is currently OFF for ${activeMember.label}. Confirm consent to share ${activeMember.label}'s records via a single-use 6-digit PIN.`,
                 [
                   { text: 'Cancel', style: 'cancel' },
                   {
@@ -850,7 +854,7 @@ export default function PatientLockerScreen() {
                       void updateMemberConsent(activeMember.id, {
                         consentGranted: true,
                         sharedWithDoctors: true,
-                      }).then(openShareModal);
+                      }).then(() => void openShareModal());
                     },
                   },
                 ]
@@ -858,7 +862,7 @@ export default function PatientLockerScreen() {
               return;
             }
 
-            openShareModal();
+            void openShareModal();
           }}
           accessibilityRole="button"
           accessibilityLabel="Share 6-Digit Doctor PIN"
@@ -866,30 +870,34 @@ export default function PatientLockerScreen() {
         >
           <KeyRound size={18} color="#FFFFFF" />
           <Text className="text-base font-semibold text-white">
-            {accessPin ? 'Manage Active Doctor PIN' : 'Share 6-Digit Doctor PIN'}
+            {hasActivePinSession
+              ? 'Generate New Single-Use Doctor PIN'
+              : 'Share 6-Digit Doctor PIN'}
           </Text>
         </Pressable>
 
-        {accessPin ? (
+        {hasActivePinSession || accessPin ? (
           <View className="bg-white/10 border border-white/20 rounded-xl p-3 flex-row items-center justify-between gap-2">
             <View className="flex-1 gap-0.5">
               <Text className="text-sm font-bold text-white">
-                Active PIN: {accessPin} • {formatPinCountdown(pinExpiresAt, nowMs)}
+                PIN Session Active ({activeMember.label}) •{' '}
+                {formatPinCountdown(pinExpiresAt, nowMs)}
               </Text>
               <Text className="text-xs text-slate-200">
-                Single-doctor clinic access • Expires automatically
+                Single-use &amp; member-bound • Encrypted server-side hash
               </Text>
             </View>
             <Pressable
               onPress={() => {
                 setAccessPin('');
+                setHasActivePinSession(false);
                 setPinExpiresAt(null);
                 void revokeDoctorPinAndConsent(patientId, activeMemberId).then(
                   () => {
                     void appendConsentAuditLog(
                       {
                         actor: activeMember.fullName || activeMember.label,
-                        action: 'Revoked Doctor PIN from Vault Banner',
+                        action: `Revoked Doctor PIN for ${activeMember.label}`,
                         expiryLabel: 'Revoked immediately',
                       },
                       patientId
@@ -1306,20 +1314,22 @@ export default function PatientLockerScreen() {
                     </Pressable>
                   </View>
 
-                  <Pressable
-                    onPress={(e) => {
-                      e.stopPropagation?.();
-                      setAutoAnalyzeViewer(false);
-                      setAutoExplainRxViewer(true);
-                      setViewingDoc(doc);
-                    }}
-                    className="min-h-[46px] bg-primary rounded-xl px-3.5 flex-row items-center justify-center gap-2"
-                  >
-                    <Sparkles size={18} color={THEME_COLORS.navy} />
-                    <Text className="text-base font-bold text-navy">
-                      Explain Medicines in Simple Language / हिंदी
-                    </Text>
-                  </Pressable>
+                  {isDocumentVerifiedDoctorRx(doc) ? (
+                    <Pressable
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        setAutoAnalyzeViewer(false);
+                        setAutoExplainRxViewer(true);
+                        setViewingDoc(doc);
+                      }}
+                      className="min-h-[46px] bg-primary rounded-xl px-3.5 flex-row items-center justify-center gap-2"
+                    >
+                      <Sparkles size={18} color={THEME_COLORS.navy} />
+                      <Text className="text-base font-bold text-navy">
+                        Explain Medicines in Simple Language / हिंदी
+                      </Text>
+                    </Pressable>
+                  ) : null}
                   <Pressable
                     onPress={(e) => {
                       e.stopPropagation?.();
@@ -1633,29 +1643,30 @@ export default function PatientLockerScreen() {
         onClose={() => setShareModalVisible(false)}
         accessPin={accessPin}
         onRefreshPin={() => {
-          const nextPin = generateOneTimePin();
-          setAccessPin(nextPin);
-          void saveLockerPin(nextPin, activeMemberId, patientId).then((exp) => {
-            if (exp) setPinExpiresAt(exp);
+          void createMemberDoctorPin(activeMemberId, patientId).then((res) => {
+            if (!res.ok || !res.pin) {
+              Alert.alert(
+                'Unable to Generate PIN',
+                res.error || 'Please ensure sharing consent is enabled.'
+              );
+              return;
+            }
+            setAccessPin(res.pin);
+            setHasActivePinSession(true);
+            setPinExpiresAt(res.expiresAt);
+            void appendConsentAuditLog(
+              {
+                actor: activeMember.fullName || activeMember.label,
+                action: `Generated new single-use Doctor PIN (${activeMember.label})`,
+                expiryLabel: 'Previous PINs revoked',
+              },
+              patientId
+            ).then(setAuditLogs);
           });
-          void recordSupabaseAuditLog({
-            userId: patientId,
-            recordId: 'doctor-pin',
-            action: 'doctor_pin_share',
-            actorId: patientId,
-            metadata: { refreshed: true, pinMasked: `****${nextPin.slice(-2)}` },
-          });
-          void appendConsentAuditLog(
-            {
-              actor: activeMember.fullName || activeMember.label,
-              action: 'Generated new 6-digit Doctor Access PIN',
-              expiryLabel: 'Previous PIN invalidated',
-            },
-            patientId
-          ).then(setAuditLogs);
         }}
         onRevokePin={() => {
           setAccessPin('');
+          setHasActivePinSession(false);
           setPinExpiresAt(null);
           void revokeDoctorPinAndConsent(patientId, activeMemberId).then(() => {
             void appendConsentAuditLog(

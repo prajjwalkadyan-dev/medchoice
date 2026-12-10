@@ -1362,73 +1362,94 @@ export async function analyzeLabReport(
 /* -------------------------------------------------------------------------- */
 
 export interface PrescriptionExplanationResult {
+  ok: boolean;
   overview: string;
   medicinePointers: { name: string; plainMeaning: string; timingTip: string }[];
   followUpNote: string;
+  disclaimer: string;
   usedGemini: boolean;
+  error?: string;
 }
 
 export async function explainPrescriptionInSimpleLanguage(
   input: {
-    diagnosis: string;
-    doctorName?: string;
-    medicines: { name: string; dosage: string }[];
-    advice?: string;
+    prescriptionId: string;
   },
   language: 'en-IN' | 'hi-IN' = 'en-IN'
 ): Promise<PrescriptionExplanationResult> {
   const isHindi = language === 'hi-IN';
+  const disclaimer = isHindi
+    ? 'यह केवल शैक्षिक स्पष्टीकरण है — खुराक में कोई भी बदलाव अपने डॉक्टर से पूछे बिना न करें।'
+    : 'Educational explanation only — never adjust prescribed doses without consulting your doctor.';
 
-  const fallback: PrescriptionExplanationResult = {
-    overview: isHindi
-      ? `डॉक्टर ने "${input.diagnosis}" के लिए ये दवाइयाँ लिखी हैं ताकि लक्षण शांत हों और आप जल्दी ठीक हों।`
-      : `Your doctor prescribed these medicines to relieve "${input.diagnosis}" and support steady recovery.`,
-    medicinePointers: input.medicines.map((m) => ({
-      name: m.name,
-      plainMeaning: isHindi
-        ? `${m.name}: डॉक्टर द्वारा बताए गए समय (${m.dosage}) पर लें।`
-        : `${m.name}: Helps manage symptoms for ${input.diagnosis}.`,
-      timingTip: isHindi
-        ? `खुराक: ${m.dosage} — पानी के साथ समय पर लें।`
-        : `Dosage: ${m.dosage} — take consistently with water.`,
-    })),
-    followUpNote:
-      input.advice ||
-      (isHindi
-        ? 'आराम करें, पर्याप्त पानी पिएं और लक्षण न घटें तो डॉक्टर से संपर्क करें।'
-        : 'Stay hydrated and contact your doctor if symptoms worsen or persist.'),
+  const failResult = (error: string): PrescriptionExplanationResult => ({
+    ok: false,
+    overview: '',
+    medicinePointers: [],
+    followUpNote: '',
+    disclaimer,
     usedGemini: false,
-  };
+    error,
+  });
+
+  if (!input.prescriptionId?.trim()) {
+    return failResult(
+      isHindi
+        ? 'सत्यापित प्रिस्क्रिप्शन आईडी आवश्यक है।'
+        : 'A verified prescription identifier is required before generating an explanation.'
+    );
+  }
 
   try {
     const aiRes = await invokeMedchoiceAi<
       Partial<PrescriptionExplanationResult>
     >('explain_prescription', {
-      diagnosis: input.diagnosis,
-      doctorName: input.doctorName || 'Doctor',
-      advice: input.advice || 'Follow instructions',
-      medicines: input.medicines,
+      prescriptionId: input.prescriptionId.trim(),
       language,
     });
 
-    if (!aiRes.ok) return fallback;
+    if (!aiRes.ok) {
+      return failResult(
+        aiRes.error ||
+          (isHindi
+            ? 'इस प्रिस्क्रिप्शन की व्याख्या केवल सत्यापित डॉक्टर रिकॉर्ड उपलब्ध होने पर ही संभव है।'
+            : 'Prescription explanation requires an authorized, backend-verified doctor prescription.')
+      );
+    }
 
     const parsed = aiRes.data;
+    const overview = String(parsed.overview || '').trim();
+    const pointers = Array.isArray(parsed.medicinePointers)
+      ? parsed.medicinePointers
+          .map((item) => ({
+            name: String(item.name || '').trim(),
+            plainMeaning: String(item.plainMeaning || '').trim(),
+            timingTip: String(item.timingTip || '').trim(),
+          }))
+          .filter((item) => item.name.length > 0)
+      : [];
+
+    if (!overview && pointers.length === 0) {
+      return failResult(
+        isHindi
+          ? 'सत्यापित प्रिस्क्रिप्शन सारांश प्राप्त नहीं हो सका।'
+          : 'Could not generate a validated explanation for this prescription right now.'
+      );
+    }
+
     return {
-      overview: parsed.overview || fallback.overview,
-      medicinePointers:
-        Array.isArray(parsed.medicinePointers) &&
-        parsed.medicinePointers.length > 0
-          ? parsed.medicinePointers.map((item) => ({
-              name: String(item.name || 'Medicine'),
-              plainMeaning: String(item.plainMeaning || ''),
-              timingTip: String(item.timingTip || ''),
-            }))
-          : fallback.medicinePointers,
-      followUpNote: parsed.followUpNote || fallback.followUpNote,
+      ok: true,
+      overview,
+      medicinePointers: pointers,
+      followUpNote: String(parsed.followUpNote || '').trim(),
+      disclaimer,
       usedGemini: true,
     };
   } catch {
-    return fallback;
+    return failResult(
+      isHindi
+        ? 'नेटवर्क त्रुटि — सत्यापित प्रिस्क्रिप्शन की जांच नहीं हो सकी।'
+        : 'Network error while verifying prescription authorization.'
+    );
   }
 }

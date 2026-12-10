@@ -4,6 +4,7 @@ import {
   DEFAULT_SIGNED_URL_TTL_SECONDS,
   HEALTH_RECORDS_BUCKET,
   isSupabaseConfigured,
+  SUPABASE_URL,
   supabase,
 } from '@/lib/supabase';
 
@@ -239,12 +240,13 @@ export async function loadPatientVitals(
   );
   if (stored && stored.recordedAt) return stored;
 
-  if (isSupabaseConfigured && memberScope === 'self') {
+  if (isSupabaseConfigured) {
     try {
       const { data, error } = await supabase
         .from('patient_vitals')
         .select('*')
         .eq('patient_id', patientId)
+        .eq('family_member_slug', memberScope)
         .order('recorded_at', { ascending: false })
         .limit(1)
         .maybeSingle();
@@ -294,11 +296,12 @@ export async function savePatientVitals(
     memberScope
   );
 
-  if (isSupabaseConfigured && memberScope === 'self') {
+  if (isSupabaseConfigured) {
     try {
       await supabase.from('patient_vitals').upsert(
         {
           patient_id: patientId,
+          family_member_slug: memberScope,
           heart_rate: vitals.heartRate,
           blood_pressure: vitals.bloodPressure,
           body_temp: vitals.bodyTemp,
@@ -308,7 +311,7 @@ export async function savePatientVitals(
           recorded_label: vitals.recordedAt,
           recorded_at: new Date().toISOString(),
         },
-        { onConflict: 'patient_id' }
+        { onConflict: 'patient_id,family_member_slug' }
       );
     } catch {
       // Saved locally in AsyncStorage
@@ -352,64 +355,147 @@ export function formatReadableDate(isoDate: string): string {
 }
 
 export function generateOneTimePin(): string {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  const cryptoApi = (
+    globalThis as { crypto?: { getRandomValues?: (arr: Uint32Array) => Uint32Array } }
+  ).crypto;
+  if (cryptoApi?.getRandomValues) {
+    const arr = new Uint32Array(1);
+    cryptoApi.getRandomValues(arr);
+    return String(100000 + (arr[0] % 900000));
+  }
+  // Never invent weak PINs when CSPRNG is absent; let server-side CSPRNG create_doctor_pin_session mint it.
+  return '';
 }
 
 export interface LockerPinDetails {
   pin: string;
+  hasActivePin: boolean;
   expiresAt: string | null;
 }
 
-const LOCKER_PIN_META_SCOPE = 'locker_pin_meta_v1';
+const LOCKER_PIN_META_SCOPE = 'locker_pin_meta_v2';
 
 export async function loadLockerPinDetails(
   memberId?: string | null,
   patientId?: string | null
 ): Promise<LockerPinDetails> {
-  if (!patientId?.trim()) return { pin: '', expiresAt: null };
+  if (!patientId?.trim()) return { pin: '', hasActivePin: false, expiresAt: null };
   const memberScope = resolveMemberScope(memberId);
-  const meta = await readScopedJsonStore<LockerPinDetails | null>(
-    patientId,
-    LOCKER_PIN_META_SCOPE,
-    null,
-    memberScope
-  );
-  if (meta && /^\d{6}$/.test(meta.pin)) {
-    return meta;
+  const meta = await readScopedJsonStore<{
+    hasActivePin?: boolean;
+    expiresAt?: string | null;
+  } | null>(patientId, LOCKER_PIN_META_SCOPE, null, memberScope);
+
+  if (
+    meta?.hasActivePin &&
+    meta.expiresAt &&
+    new Date(meta.expiresAt).getTime() > Date.now()
+  ) {
+    return { pin: '', hasActivePin: true, expiresAt: meta.expiresAt };
   }
-  const existing = await readScopedJsonStore<string | null>(
-    patientId,
-    LOCKER_PIN_SCOPE,
-    null,
-    memberScope
-  );
-  if (existing === '') {
-    return { pin: '', expiresAt: null };
-  }
-  if (existing && /^\d{6}$/.test(existing)) {
-    return { pin: existing, expiresAt: null };
-  }
-  return { pin: '', expiresAt: null };
+  return { pin: '', hasActivePin: false, expiresAt: null };
 }
 
+/**
+ * Deprecated plaintext reader retained solely as a safe empty shim.
+ * Plaintext PINs are never persisted locally or remotely.
+ */
 export async function loadOrCreateLockerPin(
-  memberId?: string | null,
-  patientId?: string | null
+  _memberId?: string | null,
+  _patientId?: string | null
 ): Promise<string> {
-  if (!patientId?.trim()) return '';
+  return '';
+}
+
+export interface CreateDoctorPinResult {
+  ok: boolean;
+  pin: string;
+  expiresAt: string | null;
+  familyMemberSlug: string;
+  error?: string;
+}
+
+export async function createMemberDoctorPin(
+  memberId?: string | null,
+  patientId?: string | null,
+  scopedDoctorId?: string | null
+): Promise<CreateDoctorPinResult> {
   const memberScope = resolveMemberScope(memberId);
-  const existing = await readScopedJsonStore<string | null>(
-    patientId,
-    LOCKER_PIN_SCOPE,
-    null,
-    memberScope
-  );
-  if (existing && /^\d{6}$/.test(existing)) {
-    return existing;
+  if (!patientId?.trim()) {
+    return {
+      ok: false,
+      pin: '',
+      expiresAt: null,
+      familyMemberSlug: memberScope,
+      error: 'Authentication required to create a Health Locker PIN.',
+    };
   }
-  const fresh = generateOneTimePin();
-  await writeScopedJsonStore(patientId, LOCKER_PIN_SCOPE, fresh, memberScope);
-  return fresh;
+
+  if (!isSupabaseConfigured) {
+    return {
+      ok: false,
+      pin: '',
+      expiresAt: null,
+      familyMemberSlug: memberScope,
+      error: 'Backend connection required to create a Doctor PIN.',
+    };
+  }
+
+  try {
+    const clientPin = generateOneTimePin();
+    const { data, error } = await supabase.rpc('create_doctor_pin_session', {
+      p_family_member_slug: memberScope,
+      p_scoped_doctor_id: scopedDoctorId ?? null,
+      p_pin_code: clientPin || null,
+    });
+
+    if (error || !data) {
+      return {
+        ok: false,
+        pin: '',
+        expiresAt: null,
+        familyMemberSlug: memberScope,
+        error: error?.message || 'Unable to generate Doctor PIN right now.',
+      };
+    }
+
+    const row = data as Record<string, unknown>;
+    if (!row.ok || !row.pin) {
+      return {
+        ok: false,
+        pin: '',
+        expiresAt: null,
+        familyMemberSlug: memberScope,
+        error: String(row.error || 'Could not enable Doctor PIN sharing.'),
+      };
+    }
+
+    const expiresAt = row.expires_at ? String(row.expires_at) : null;
+    await writeScopedJsonStore(
+      patientId,
+      LOCKER_PIN_META_SCOPE,
+      { hasActivePin: true, expiresAt },
+      memberScope
+    );
+    // Purge any legacy plaintext PIN storage key
+    await writeScopedJsonStore(patientId, LOCKER_PIN_SCOPE, '', memberScope);
+
+    return {
+      ok: true,
+      pin: String(row.pin),
+      expiresAt,
+      familyMemberSlug: String(row.family_member_slug || memberScope),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      pin: '',
+      expiresAt: null,
+      familyMemberSlug: memberScope,
+      error:
+        err instanceof Error ? err.message : 'Unable to create Doctor PIN.',
+    };
+  }
 }
 
 export async function saveLockerPin(
@@ -420,35 +506,36 @@ export async function saveLockerPin(
 ): Promise<string | null> {
   if (!patientId?.trim()) return null;
   const memberScope = resolveMemberScope(memberId);
-  const expiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
-  await Promise.all([
-    writeScopedJsonStore(patientId, LOCKER_PIN_SCOPE, pin, memberScope),
-    writeScopedJsonStore(
-      patientId,
-      LOCKER_PIN_META_SCOPE,
-      { pin, expiresAt },
-      memberScope
-    ),
-  ]);
-  if (isSupabaseConfigured && /^\d{6}$/.test(pin)) {
-    try {
-      await supabase.from('doctor_pin_sessions').insert({
-        patient_id: patientId,
-        pin_code: pin,
-        scoped_doctor_id: scopedDoctorId ?? null,
-        expires_at: expiresAt,
-        revoked_at: null,
-      });
-    } catch {
-      // Saved locally
+  if (!isSupabaseConfigured || !/^\d{6}$/.test(pin.trim())) return null;
+  try {
+    const { data, error } = await supabase.rpc('create_doctor_pin_session', {
+      p_family_member_slug: memberScope,
+      p_scoped_doctor_id: scopedDoctorId ?? null,
+      p_pin_code: pin.trim(),
+    });
+    if (!error && data && (data as Record<string, unknown>).ok) {
+      const expiresAt = (data as Record<string, unknown>).expires_at
+        ? String((data as Record<string, unknown>).expires_at)
+        : null;
+      await writeScopedJsonStore(
+        patientId,
+        LOCKER_PIN_META_SCOPE,
+        { hasActivePin: true, expiresAt },
+        memberScope
+      );
+      await writeScopedJsonStore(patientId, LOCKER_PIN_SCOPE, '', memberScope);
+      return expiresAt;
     }
+  } catch {
+    // Non-fatal
   }
-  return expiresAt;
+  return null;
 }
 
 export interface RedeemPinResult {
   ok: boolean;
   patientId: string | null;
+  familyMemberSlug?: string;
   patientName?: string;
   bloodGroup?: string | null;
   age?: number | null;
@@ -497,6 +584,9 @@ export async function redeemDoctorPinSession(
     return {
       ok: true,
       patientId: String(row.patient_id),
+      familyMemberSlug: row.family_member_slug
+        ? String(row.family_member_slug)
+        : 'self',
       patientName: row.patient_name ? String(row.patient_name) : 'Patient',
       bloodGroup: row.blood_group ? String(row.blood_group) : null,
       age: typeof row.age === 'number' ? row.age : null,
@@ -529,7 +619,7 @@ export async function revokeDoctorPinAndConsent(
     writeScopedJsonStore(
       patientId,
       LOCKER_PIN_META_SCOPE,
-      { pin: '', expiresAt: null },
+      { hasActivePin: false, expiresAt: null },
       memberScope
     ),
   ]);
@@ -537,6 +627,7 @@ export async function revokeDoctorPinAndConsent(
     try {
       await supabase.rpc('revoke_doctor_pin_and_consent', {
         p_doctor_id: doctorId ?? null,
+        p_family_member_slug: memberScope,
       });
     } catch {
       // Cleared locally
@@ -545,10 +636,12 @@ export async function revokeDoctorPinAndConsent(
 }
 
 export async function doctorFetchConsentedRecords(
-  patientId: string
+  patientId: string,
+  memberId?: string | null
 ): Promise<{
   ok: boolean;
   error?: string;
+  familyMemberSlug?: string;
   patientName?: string;
   age?: number | null;
   bloodGroup?: string | null;
@@ -560,10 +653,11 @@ export async function doctorFetchConsentedRecords(
   if (!isSupabaseConfigured || !patientId.trim()) {
     return { ok: false, error: 'Backend connection required.', history: [], documents: [] };
   }
+  const memberScope = resolveMemberScope(memberId);
   try {
     const { data, error } = await supabase.rpc(
       'doctor_get_consented_patient_records',
-      { p_patient_id: patientId }
+      { p_patient_id: patientId, p_member_slug: memberScope }
     );
     if (error || !data) {
       return {
@@ -597,6 +691,9 @@ export async function doctorFetchConsentedRecords(
 
     return {
       ok: true,
+      familyMemberSlug: payload.family_member_slug
+        ? String(payload.family_member_slug)
+        : memberScope,
       patientName: String(prof.full_name || 'Patient'),
       age: typeof prof.age === 'number' ? prof.age : null,
       bloodGroup: prof.blood_group ? String(prof.blood_group) : null,
@@ -673,12 +770,13 @@ export async function fetchMedicalHistory(
   if (!patientId?.trim()) return [];
   const memberScope = resolveMemberScope(memberId);
 
-  if (isSupabaseConfigured && memberScope === 'self') {
+  if (isSupabaseConfigured) {
     try {
       const { data, error } = await supabase
         .from('medical_history')
         .select('*')
         .eq('patient_id', patientId)
+        .eq('family_member_slug', memberScope)
         .order('diagnosed_date', { ascending: false });
 
       if (!error && data && data.length > 0) {
@@ -746,12 +844,13 @@ export async function addMedicalHistoryEntry(
   const memberScope = resolveMemberScope(memberId);
   let savedEntry = localEntry;
 
-  if (isSupabaseConfigured && memberScope === 'self') {
+  if (isSupabaseConfigured) {
     try {
       const { data, error } = await supabase
         .from('medical_history')
         .insert({
           patient_id: patientId,
+          family_member_slug: memberScope,
           condition_name: localEntry.conditionName,
           diagnosed_date: localEntry.diagnosedDate,
           medicines_used: medicineNames,
@@ -801,18 +900,20 @@ export async function fetchHealthDocuments(
   );
   const localDocs = Array.isArray(stored) ? stored : [];
 
-  if (isSupabaseConfigured && memberScope === 'self') {
+  if (isSupabaseConfigured) {
     try {
       const [docsRes, rxRes] = await Promise.all([
         supabase
           .from('health_documents')
           .select('*')
           .eq('patient_id', patientId)
+          .eq('family_member_slug', memberScope)
           .order('document_date', { ascending: false }),
         supabase
           .from('prescriptions')
           .select('*')
           .or(`patient_user_id.eq.${patientId},patient_id.eq.${patientId}`)
+          .eq('family_member_slug', memberScope)
           .order('issued_at', { ascending: false }),
       ]);
 
@@ -928,6 +1029,7 @@ export async function recordSupabaseAuditLog(input: {
   recordId?: string | null;
   action: AuditLogAction;
   actorId?: string | null;
+  familyMemberSlug?: string | null;
   metadata?: Record<string, unknown>;
 }): Promise<void> {
   if (!isSupabaseConfigured || (!input.userId && !input.actorId)) return;
@@ -939,11 +1041,26 @@ export async function recordSupabaseAuditLog(input: {
       actor_id: input.actorId ?? input.userId ?? null,
       actor_user_id: input.actorId ?? input.userId ?? null,
       target_patient_id: input.userId ?? null,
+      family_member_slug: input.familyMemberSlug ?? null,
       metadata: input.metadata ?? {},
       created_at: new Date().toISOString(),
     });
   } catch {
     // Audit logging is best-effort when offline
+  }
+}
+
+function isAllowedRemoteStorageUrl(candidate: string): boolean {
+  if (!SUPABASE_URL) return false;
+  try {
+    const parsedCandidate = new URL(candidate);
+    const parsedSupabase = new URL(SUPABASE_URL);
+    return (
+      parsedCandidate.protocol === 'https:' &&
+      parsedCandidate.hostname === parsedSupabase.hostname
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -1005,15 +1122,24 @@ export async function resolveSignedStorageUrl(
   );
 
   if (!ref) {
-    if (options?.logView && (options.patientId || options.actorId)) {
-      void recordSupabaseAuditLog({
-        userId: options.patientId,
-        recordId: options.recordId ?? null,
-        action: 'signed_url_view',
-        actorId: options.actorId ?? options.patientId,
-      });
+    const isLocalFile =
+      trimmed.startsWith('file://') ||
+      trimmed.startsWith('content://');
+    if (isLocalFile) {
+      return trimmed;
     }
-    return trimmed;
+    if (isAllowedRemoteStorageUrl(trimmed)) {
+      if (options?.logView && (options.patientId || options.actorId)) {
+        void recordSupabaseAuditLog({
+          userId: options.patientId,
+          recordId: options.recordId ?? null,
+          action: 'signed_url_view',
+          actorId: options.actorId ?? options.patientId,
+        });
+      }
+      return trimmed;
+    }
+    return null;
   }
 
   if (!isSupabaseConfigured) {
@@ -1079,14 +1205,12 @@ export async function uploadHealthDocument(input: {
     summaryText: `File "${input.fileName}" added to your MEDCHOICE Health Locker.`,
   };
 
-  if (isSupabaseConfigured && input.patientId) {
+  const memberScope = resolveMemberScope(input.memberId);
+  if (isSupabaseConfigured && input.patientId && input.uri?.trim()) {
     try {
       const response = await fetch(input.uri);
       const arrayBuffer = await response.arrayBuffer();
-      const safeMemberId = (input.memberId || 'self').replace(
-        /[^a-zA-Z0-9_-]/g,
-        '_'
-      );
+      const safeMemberId = memberScope.replace(/[^a-zA-Z0-9_-]/g, '_');
       const safeFileName = input.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
       const storagePath = `${input.patientId}/${safeMemberId}/${Date.now()}_${safeFileName}`;
 
@@ -1105,6 +1229,7 @@ export async function uploadHealthDocument(input: {
           .from('health_documents')
           .insert({
             patient_id: input.patientId,
+            family_member_slug: memberScope,
             title: input.title.trim(),
             category: input.category,
             issuer_name: input.issuerName.trim() || 'Uploaded by You',
@@ -1128,10 +1253,12 @@ export async function uploadHealthDocument(input: {
           recordId: createdDoc.id,
           action: 'file_upload',
           actorId: input.patientId,
+          familyMemberSlug: memberScope,
           metadata: {
             bucket: HEALTH_RECORDS_BUCKET,
             storagePath,
             category: input.category,
+            familyMemberSlug: memberScope,
           },
         });
       }
@@ -1167,13 +1294,41 @@ export async function deleteHealthDocument(
   if (!patientId?.trim()) return [];
   const memberScope = resolveMemberScope(memberId);
 
-  if (isSupabaseConfigured && memberScope === 'self') {
+  if (isSupabaseConfigured) {
     try {
+      const { data: row } = await supabase
+        .from('health_documents')
+        .select('id, file_url')
+        .eq('id', documentId)
+        .eq('patient_id', patientId)
+        .eq('family_member_slug', memberScope)
+        .maybeSingle();
+
+      if (row?.file_url) {
+        const ref = parseStorageReference(
+          String(row.file_url),
+          HEALTH_RECORDS_BUCKET
+        );
+        if (ref) {
+          await supabase.storage.from(ref.bucket).remove([ref.storagePath]);
+        }
+      }
+
       await supabase
         .from('health_documents')
         .delete()
         .eq('id', documentId)
-        .eq('patient_id', patientId);
+        .eq('patient_id', patientId)
+        .eq('family_member_slug', memberScope);
+
+      void recordSupabaseAuditLog({
+        userId: patientId,
+        recordId: documentId,
+        action: 'record_delete',
+        actorId: patientId,
+        familyMemberSlug: memberScope,
+        metadata: { familyMemberSlug: memberScope },
+      });
     } catch {
       // Continue deleting from user-scoped AsyncStorage store.
     }
@@ -1379,6 +1534,7 @@ export async function saveDoctorPrescriptionToLocker(input: {
               : null,
           patient_id: input.patientUserId ?? null,
           patient_user_id: input.patientUserId ?? null,
+          family_member_slug: resolveMemberScope(input.memberId),
           patient_name: input.patientName ?? 'Patient',
           doctor_id: input.doctorUserId,
           doctor_user_id: input.doctorUserId,

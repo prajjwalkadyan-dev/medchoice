@@ -8,6 +8,7 @@ export const PRESCRIPTION_FILES_BUCKET = 'prescription-files';
 export const DEFAULT_SIGNED_URL_TTL_SECONDS = 900;
 
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL?.trim() ?? '';
+export const SUPABASE_URL = supabaseUrl;
 const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY?.trim() ?? '';
 
 export const isSupabaseConfigured =

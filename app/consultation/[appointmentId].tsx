@@ -47,6 +47,7 @@ import { isSupabaseConfigured, supabase } from '../../services/supabase';
 
 interface ConsultationDetails {
   id: string;
+  familyMemberSlug: string;
   doctorName: string;
   doctorRegNo: string;
   clinicName: string;
@@ -87,23 +88,31 @@ export default function VideoConsultationRoomScreen() {
   const cleanAppointmentId =
     typeof appointmentId === 'string' ? appointmentId : 'room';
   const isDoctor =
-    effectiveRole === 'doctor' || effectiveRole === 'clinic';
+    (effectiveRole === 'doctor' || effectiveRole === 'clinic') &&
+    doctorApplication?.verification_status === 'verified';
 
   const [loading, setLoading] = useState(true);
+  const [accessDeniedReason, setAccessDeniedReason] = useState<string | null>(
+    null
+  );
+  const [authorizedRole, setAuthorizedRole] = useState<'patient' | 'doctor' | null>(
+    null
+  );
   const [details, setDetails] = useState<ConsultationDetails>({
     id: cleanAppointmentId,
-    doctorName: doctorApplication?.full_name || 'Verified MEDCHOICE Doctor',
-    doctorRegNo: doctorApplication?.medical_reg_number || 'NMC-Verified',
-    clinicName: doctorApplication?.clinic_name || 'MEDCHOICE Video Clinic',
-    specialty: doctorApplication?.specialty || 'General Medicine',
-    doctorUserId: doctorApplication?.user_id ?? null,
-    doctorApplicationId: doctorApplication?.id ?? null,
+    familyMemberSlug: 'self',
+    doctorName: 'MEDCHOICE Doctor',
+    doctorRegNo: 'Pending Verification',
+    clinicName: 'MEDCHOICE Video Clinic',
+    specialty: 'General Medicine',
+    doctorUserId: null,
+    doctorApplicationId: null,
     patientUserId: null,
     patientName: 'Patient',
     patientAge: null,
     patientBloodGroup: 'Not provided',
     patientAllergies: [],
-    videoRoomId: `medchoice-consult-${cleanAppointmentId}`,
+    videoRoomId: '',
     videoCallStatus: 'scheduled',
   });
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -136,111 +145,88 @@ export default function VideoConsultationRoomScreen() {
 
     async function bootstrapRoom() {
       try {
-        if (
-          isSupabaseConfigured &&
-          /^[0-9a-f-]{36}$/i.test(cleanAppointmentId)
-        ) {
-          const { data: apt } = await supabase
-            .from('appointments')
-            .select('*')
-            .eq('id', cleanAppointmentId)
-            .maybeSingle();
-
-          if (apt && active) {
-            let pAge: number | null = null;
-            let pBlood = 'Not provided';
-            let pAllergies: string[] = [];
-            let pName = String(apt.patient_name || 'Patient');
-
-            if (apt.patient_user_id) {
-              const { data: patProfile } = await supabase
-                .from('profiles')
-                .select('*')
-                .eq('id', apt.patient_user_id)
-                .maybeSingle();
-
-              if (patProfile) {
-                pName = patProfile.full_name || pName;
-                pAge =
-                  typeof patProfile.age === 'number' ? patProfile.age : null;
-                pBlood = patProfile.blood_group || 'Not provided';
-                pAllergies = Array.isArray(patProfile.allergies)
-                  ? patProfile.allergies.map(String)
-                  : [];
-              }
-            }
-
-            const resolvedRoomId =
-              apt.video_room_id || `medchoice-consult-${cleanAppointmentId}`;
-
-            setDetails({
-              id: String(apt.id),
-              doctorName: String(
-                apt.doctor_name ||
-                  doctorApplication?.full_name ||
-                  'Verified Doctor'
-              ),
-              doctorRegNo: String(
-                apt.doctor_reg_no ||
-                  doctorApplication?.medical_reg_number ||
-                  'NMC-Verified'
-              ),
-              clinicName: String(
-                apt.clinic_name ||
-                  doctorApplication?.clinic_name ||
-                  'MEDCHOICE Clinic'
-              ),
-              specialty: String(
-                apt.specialty ||
-                  doctorApplication?.specialty ||
-                  'General Medicine'
-              ),
-              doctorUserId: doctorApplication?.user_id ?? null,
-              doctorApplicationId: apt.doctor_application_id
-                ? String(apt.doctor_application_id)
-                : null,
-              patientUserId: apt.patient_user_id
-                ? String(apt.patient_user_id)
-                : null,
-              patientName: pName,
-              patientAge: pAge,
-              patientBloodGroup: pBlood,
-              patientAllergies: pAllergies,
-              videoRoomId: String(resolvedRoomId),
-              videoCallStatus:
-                apt.video_call_status === 'doctor_joined' ||
-                apt.video_call_status === 'ended'
-                  ? apt.video_call_status
-                  : 'scheduled',
-            });
-
-            if (isDoctor && apt.video_call_status !== 'doctor_joined') {
-              await supabase
-                .from('appointments')
-                .update({ video_call_status: 'doctor_joined' })
-                .eq('id', cleanAppointmentId);
-            }
-            setLoading(false);
-            return;
+        if (!user?.id) {
+          if (active) {
+            setAccessDeniedReason(
+              'Please sign in with an authorized patient or verified doctor account to join this consultation.'
+            );
           }
+          return;
         }
 
-        // Local cache fallback
-        const localApts = await loadPatientAppointments(user?.id ?? null);
-        const match = localApts.find((a) => a.id === cleanAppointmentId);
-        if (match && active) {
-          setDetails((prev) => ({
-            ...prev,
-            doctorName: match.doctorName,
-            doctorRegNo: match.doctorRegNo || prev.doctorRegNo,
-            clinicName: match.clinicName,
-            specialty: match.specialty,
-            patientName: match.patientName || prev.patientName,
-            videoRoomId:
-              match.videoRoomId || `medchoice-consult-${cleanAppointmentId}`,
-            videoCallStatus: match.videoCallStatus || 'scheduled',
-          }));
+        if (
+          !isSupabaseConfigured ||
+          !/^[0-9a-f-]{36}$/i.test(cleanAppointmentId)
+        ) {
+          if (active) {
+            setAccessDeniedReason(
+              'Verified server appointment authorization is required before entering a video consultation room.'
+            );
+          }
+          return;
         }
+
+        const { data, error } = await supabase.rpc(
+          'get_authorized_consultation_session',
+          { p_appointment_id: cleanAppointmentId }
+        );
+
+        if (!active) return;
+
+        if (error || !data) {
+          setAccessDeniedReason(
+            error?.message ||
+              'Unable to verify consultation access right now. Check your connection and try again.'
+          );
+          return;
+        }
+
+        const payload = data as Record<string, unknown>;
+        if (!payload.authorized || !payload.appointment) {
+          setAccessDeniedReason(
+            String(
+              payload.error ||
+                'You are not authorized to access this consultation room.'
+            )
+          );
+          return;
+        }
+
+        const apt = payload.appointment as Record<string, unknown>;
+        const roleFromServer =
+          payload.role === 'doctor' ? 'doctor' : 'patient';
+        setAuthorizedRole(roleFromServer);
+        setAccessDeniedReason(null);
+
+        setDetails({
+          id: String(apt.id),
+          familyMemberSlug: String(apt.family_member_slug || 'self'),
+          doctorName: String(apt.doctor_name || 'Verified Doctor'),
+          doctorRegNo: String(apt.doctor_reg_no || 'NMC-Verified'),
+          clinicName: String(apt.clinic_name || 'MEDCHOICE Clinic'),
+          specialty: String(apt.specialty || 'General Medicine'),
+          doctorUserId:
+            roleFromServer === 'doctor' ? user.id : null,
+          doctorApplicationId: apt.doctor_application_id
+            ? String(apt.doctor_application_id)
+            : null,
+          patientUserId: apt.patient_user_id
+            ? String(apt.patient_user_id)
+            : null,
+          patientName: String(apt.patient_name || 'Patient'),
+          patientAge:
+            typeof apt.patient_age === 'number' ? apt.patient_age : null,
+          patientBloodGroup: String(apt.patient_blood_group || 'Not provided'),
+          patientAllergies: Array.isArray(apt.patient_allergies)
+            ? apt.patient_allergies.map(String)
+            : [],
+          videoRoomId: String(apt.video_room_id || ''),
+          videoCallStatus:
+            apt.video_call_status === 'doctor_joined' ||
+            apt.video_call_status === 'ended'
+              ? apt.video_call_status
+              : 'scheduled',
+        });
       } finally {
         if (active) setLoading(false);
       }
@@ -250,9 +236,12 @@ export default function VideoConsultationRoomScreen() {
 
     if (
       !isSupabaseConfigured ||
+      !user?.id ||
       !/^[0-9a-f-]{36}$/i.test(cleanAppointmentId)
     ) {
-      return undefined;
+      return () => {
+        active = false;
+      };
     }
 
     const channel = supabase
@@ -267,6 +256,14 @@ export default function VideoConsultationRoomScreen() {
         },
         (payload) => {
           const nextStatus = payload.new?.video_call_status;
+          const nextAptStatus = payload.new?.status;
+          if (nextAptStatus === 'cancelled' || nextStatus === 'ended') {
+            setAccessDeniedReason(
+              nextAptStatus === 'cancelled'
+                ? 'This appointment was cancelled and the video room is closed.'
+                : 'This video consultation has ended.'
+            );
+          }
           if (
             nextStatus === 'scheduled' ||
             nextStatus === 'doctor_joined' ||
@@ -282,30 +279,30 @@ export default function VideoConsultationRoomScreen() {
       active = false;
       void supabase.removeChannel(channel);
     };
-  }, [
-    cleanAppointmentId,
-    doctorApplication?.clinic_name,
-    doctorApplication?.full_name,
-    doctorApplication?.id,
-    doctorApplication?.medical_reg_number,
-    doctorApplication?.specialty,
-    doctorApplication?.user_id,
-    isDoctor,
-    user?.id,
-  ]);
+  }, [cleanAppointmentId, user?.id]);
+
+  const isEffectiveDoctor = authorizedRole === 'doctor' && isDoctor;
 
   const jitsiUrl = useMemo(() => {
+    if (!details.videoRoomId || accessDeniedReason) return '';
     const userName =
       profile?.full_name?.trim() ||
       displayName ||
-      (isDoctor ? details.doctorName : 'MEDCHOICE Patient');
+      (isEffectiveDoctor ? details.doctorName : 'MEDCHOICE Patient');
 
     return `https://meet.jit.si/${encodeURIComponent(
       details.videoRoomId
     )}#config.prejoinPageEnabled=false&config.startWithAudioMuted=false&userInfo.displayName="${encodeURIComponent(
       userName
     )}"`;
-  }, [details.doctorName, details.videoRoomId, displayName, isDoctor, profile?.full_name]);
+  }, [
+    accessDeniedReason,
+    details.doctorName,
+    details.videoRoomId,
+    displayName,
+    isEffectiveDoctor,
+    profile?.full_name,
+  ]);
 
   function handleAddMedicine() {
     if (!medName.trim()) return;
@@ -426,6 +423,7 @@ export default function VideoConsultationRoomScreen() {
               : null,
             patient_id: details.patientUserId,
             patient_user_id: details.patientUserId,
+            family_member_slug: details.familyMemberSlug,
             patient_name: details.patientName,
             doctor_id: user.id,
             doctor_user_id: user.id,
@@ -486,6 +484,7 @@ export default function VideoConsultationRoomScreen() {
         doctorUserId: user?.id ?? null,
         doctorApplicationId: details.doctorApplicationId,
         patientUserId: details.patientUserId,
+        memberId: details.familyMemberSlug,
         patientName: details.patientName,
         appointmentId: cleanAppointmentId,
         clinicName: details.clinicName,
@@ -515,17 +514,16 @@ export default function VideoConsultationRoomScreen() {
     if (
       isSupabaseConfigured &&
       /^[0-9a-f-]{36}$/i.test(cleanAppointmentId) &&
-      isDoctor
+      authorizedRole
     ) {
-      await supabase
-        .from('appointments')
-        .update({ video_call_status: 'ended' })
-        .eq('id', cleanAppointmentId);
+      await supabase.rpc('end_consultation_call', {
+        p_appointment_id: cleanAppointmentId,
+      });
     }
 
     if (router.canGoBack()) {
       router.back();
-    } else if (isDoctor) {
+    } else if (isEffectiveDoctor) {
       router.replace('/(doctor)/appointments');
     } else {
       router.replace('/(patient)/appointments');
@@ -563,7 +561,7 @@ export default function VideoConsultationRoomScreen() {
         </View>
 
         <View className="flex-row items-center gap-2">
-          {isDoctor ? (
+          {isEffectiveDoctor && !accessDeniedReason ? (
             <Pressable
               onPress={() => {
                 setRxSentCode(null);
@@ -580,9 +578,11 @@ export default function VideoConsultationRoomScreen() {
             <View className="flex-1 bg-white/10 border border-white/15 rounded-xl px-3 py-2 flex-row items-center gap-2">
               <Video size={17} color="#16C6B1" />
               <Text className="text-base font-semibold text-mint flex-1">
-                {details.videoCallStatus === 'doctor_joined'
-                  ? 'Doctor is in the room'
-                  : 'Encrypted 1-on-1 Call'}
+                {accessDeniedReason
+                  ? 'Consultation Access Restricted'
+                  : details.videoCallStatus === 'doctor_joined'
+                    ? 'Doctor is in the room'
+                    : 'Authorized Video Consultation'}
               </Text>
             </View>
           )}
@@ -592,7 +592,9 @@ export default function VideoConsultationRoomScreen() {
             className="min-h-[44px] bg-red-600 rounded-xl px-4 flex-row items-center justify-center gap-1.5 active:opacity-90"
           >
             <PhoneOff size={17} color="#FFFFFF" />
-            <Text className="text-base font-bold text-white">End Call</Text>
+            <Text className="text-base font-bold text-white">
+              {accessDeniedReason ? 'Close' : 'End Call'}
+            </Text>
           </Pressable>
         </View>
       </View>
@@ -602,8 +604,24 @@ export default function VideoConsultationRoomScreen() {
         <View className="flex-1 items-center justify-center bg-navy gap-3">
           <ActivityIndicator size="large" color="#16C6B1" />
           <Text className="text-base font-semibold text-mint">
-            Connecting encrypted 1-on-1 room...
+            Verifying consultation authorization...
           </Text>
+        </View>
+      ) : accessDeniedReason || !jitsiUrl ? (
+        <View className="flex-1 items-center justify-center bg-canvas px-6 gap-4">
+          <SurfaceCard className="w-full gap-3 border-2 border-allergy-border bg-allergy-bg">
+            <Text className="text-xl font-extrabold text-allergy-text">
+              Consultation Unavailable
+            </Text>
+            <Text className="text-base text-allergy-text leading-6">
+              {accessDeniedReason ||
+                'Unable to authorize this consultation session.'}
+            </Text>
+            <PrimaryButton
+              label="Return to Appointments"
+              onPress={() => void handleEndCall()}
+            />
+          </SurfaceCard>
         </View>
       ) : Platform.OS === 'web' ? (
         <View className="flex-1 bg-slate-900">
@@ -622,12 +640,26 @@ export default function VideoConsultationRoomScreen() {
           domStorageEnabled
           allowsInlineMediaPlayback
           mediaPlaybackRequiresUserAction={false}
+          onShouldStartLoadWithRequest={(req) =>
+            req.url.startsWith('https://meet.jit.si/')
+          }
           onPermissionRequest={(event: {
+            origin?: string;
             grant?: (resources: unknown) => void;
             resources?: unknown;
           }) => {
-            if (event?.grant && event?.resources) {
-              event.grant(event.resources);
+            const origin = String(event?.origin || 'https://meet.jit.si');
+            if (
+              origin.startsWith('https://meet.jit.si') &&
+              event?.grant &&
+              Array.isArray(event?.resources)
+            ) {
+              const allowed = event.resources.filter((r) =>
+                /AUDIO_CAPTURE|VIDEO_CAPTURE|audio|video/i.test(String(r))
+              );
+              if (allowed.length > 0) {
+                event.grant(allowed);
+              }
             }
           }}
         />

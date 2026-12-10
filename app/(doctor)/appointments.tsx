@@ -58,9 +58,6 @@ import {
   pushNotification,
 } from '@/lib/ecosystem-store';
 import {
-  fetchHealthDocuments,
-  loadOrCreateLockerPin,
-  loadPatientProfile,
   redeemDoctorPinSession,
 } from '@/lib/health-locker';
 import { isSupabaseConfigured, supabase } from '../../services/supabase';
@@ -95,36 +92,24 @@ export default function DoctorAppointmentsScreen() {
 
   const [pinModalVisible, setPinModalVisible] = useState(false);
   const [pinInput, setPinInput] = useState('');
-  const [activeLockerPin, setActiveLockerPin] = useState('');
 
   const refreshDoctorDashboard = useCallback(async () => {
     await refreshAuthProfile();
-    const [
-      loadedClinic,
-      loadedQueue,
-      lockerPin,
-      docs,
-      profile,
-      loadedToken,
-      remoteApts,
-    ] = await Promise.all([
-      loadClinicSetup(displayName),
-      loadDoctorQueue(),
-      loadOrCreateLockerPin('self', user?.id ?? null),
-      fetchHealthDocuments(null),
-      loadPatientProfile(null, 'self', user?.id ?? null),
-      loadClinicTokenState(doctorApplication?.id),
-      loadDoctorAppointmentsFromSupabase(doctorApplication?.id),
-    ]);
+    const [loadedClinic, loadedQueue, loadedToken, remoteApts] =
+      await Promise.all([
+        loadClinicSetup(displayName),
+        loadDoctorQueue(),
+        loadClinicTokenState(doctorApplication?.id),
+        loadDoctorAppointmentsFromSupabase(doctorApplication?.id),
+      ]);
     setClinicSetup(loadedClinic);
     setQueue(loadedQueue);
     setLiveAppointments(remoteApts);
-    setActiveLockerPin(lockerPin);
-    setReportsCount(docs.length);
-    setAllergyAlertsCount(profile.allergies.length);
+    setReportsCount(0);
+    setAllergyAlertsCount(0);
     setTokenState(loadedToken);
     setSetupLoaded(true);
-  }, [displayName, doctorApplication?.id, refreshAuthProfile, user?.id]);
+  }, [displayName, doctorApplication?.id, refreshAuthProfile]);
 
   useFocusEffect(
     useCallback(() => {
@@ -246,6 +231,8 @@ export default function DoctorAppointmentsScreen() {
         ? {
             ...item,
             id: redeemRes.patientId || item.id,
+            patientUserId: redeemRes.patientId,
+            familyMemberSlug: redeemRes.familyMemberSlug || 'self',
             patientName: redeemRes.patientName || item.patientName,
             bloodGroup: redeemRes.bloodGroup || item.bloodGroup,
             age: redeemRes.age ?? item.age,
@@ -763,17 +750,6 @@ export default function DoctorAppointmentsScreen() {
                 placeholderTextColor="#64748B"
                 className="min-h-[56px] bg-canvas border border-surface-border rounded-xl px-4 text-center text-2xl font-bold text-royal tracking-[6px]"
               />
-
-              {activeLockerPin ? (
-                <Pressable
-                  onPress={() => setPinInput(activeLockerPin)}
-                  className="bg-primary-soft border border-primary-border rounded-xl p-3"
-                >
-                  <Text className="text-base text-primary-dark text-center font-medium">
-                    Active Patient Test PIN: {activeLockerPin} (tap to autofill)
-                  </Text>
-                </Pressable>
-              ) : null}
 
               <PrimaryButton
                 label="Unlock & View Health Locker"
