@@ -1,11 +1,10 @@
-const PRIMARY_FLASH_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-3-flash-preview',
-  'gemini-flash-latest',
-  'gemini-flash-lite-latest',
-] as const;
+import { isSupabaseConfigured, supabase } from './supabase';
 
-let cachedDiscoveredFlashModels: string[] | null = null;
+export type MedchoiceAiAction =
+  | 'medicine_search'
+  | 'scan_label'
+  | 'analyze_report'
+  | 'explain_prescription';
 
 export function extractJsonObject(rawText: string): Record<string, unknown> {
   const cleaned = rawText
@@ -36,148 +35,75 @@ export function extractJsonObject(rawText: string): Record<string, unknown> {
   }
 }
 
-async function discoverFlashModels(apiKey: string): Promise<string[]> {
-  if (cachedDiscoveredFlashModels && cachedDiscoveredFlashModels.length > 0) {
-    return cachedDiscoveredFlashModels;
+export async function invokeMedchoiceAi<T = Record<string, unknown>>(
+  action: MedchoiceAiAction,
+  payload: Record<string, unknown>
+): Promise<
+  | { ok: true; data: T; grounded?: boolean }
+  | { ok: false; error: string; statusCode?: number }
+> {
+  if (!isSupabaseConfigured) {
+    return {
+      ok: false,
+      error: 'MEDCHOICE cloud connection is not configured.',
+    };
   }
 
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
-        apiKey
-      )}`
-    );
-    if (!res.ok) return [];
-    const data = (await res.json()) as {
-      models?: Array<{
-        name?: string;
-        supportedGenerationMethods?: string[];
-      }>;
+    const { data, error } = await supabase.functions.invoke<{
+      data?: T;
+      grounded?: boolean;
+      error?: string;
+      code?: number;
+    }>('medchoice-ai', {
+      body: { action, payload },
+    });
+
+    if (error) {
+      const ctx = (error as { context?: { status?: number } }).context;
+      const statusCode =
+        typeof ctx?.status === 'number' ? ctx.status : undefined;
+
+      if (statusCode === 401) {
+        return {
+          ok: false,
+          statusCode: 401,
+          error:
+            'Please sign in with your MEDCHOICE account to access live clinical lookups.',
+        };
+      }
+
+      return {
+        ok: false,
+        statusCode,
+        error: statusCode
+          ? `MEDCHOICE live clinical database is temporarily unreachable (Code ${statusCode}). Please try again.`
+          : 'MEDCHOICE live clinical database is temporarily unreachable. Please check your connection and try again.',
+      };
+    }
+
+    if (!data?.data) {
+      return {
+        ok: false,
+        statusCode: typeof data?.code === 'number' ? data.code : undefined,
+        error:
+          data?.error ||
+          'MEDCHOICE live clinical database returned an empty response.',
+      };
+    }
+
+    return {
+      ok: true,
+      data: data.data,
+      grounded: Boolean(data.grounded),
     };
-
-    const dynamicModels = (data.models ?? [])
-      .filter((m) => {
-        const name = (m.name ?? '').toLowerCase();
-        const methods = m.supportedGenerationMethods ?? [];
-        return (
-          methods.includes('generateContent') &&
-          name.includes('flash') &&
-          !name.includes('tts') &&
-          !name.includes('image')
-        );
-      })
-      .map((m) => String(m.name).replace(/^models\//, ''))
-      .filter((id) => !PRIMARY_FLASH_MODELS.includes(id as never));
-
-    cachedDiscoveredFlashModels = dynamicModels;
-    return dynamicModels;
-  } catch {
-    return [];
-  }
-}
-
-export async function callGeminiWithFallback(input: {
-  parts: Array<Record<string, unknown>>;
-  useGoogleSearch?: boolean;
-  temperature?: number;
-}): Promise<
-  | { ok: true; text: string; model: string }
-  | { ok: false; error: string; statusCode?: number }
-> {
-  const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  } catch (err) {
     return {
       ok: false,
-      error: 'API key missing in app bundle',
+      error:
+        err instanceof Error
+          ? err.message
+          : 'MEDCHOICE live clinical database is temporarily unreachable.',
     };
   }
-
-  const temp = input.temperature ?? 0.1;
-  // Always try standard JSON generateContent first (fast, reliable, avoids Search Grounding 429 limits).
-  // Optionally allow googleSearch fallback only if explicitly requested and primary returns empty.
-  const attemptConfigs = input.useGoogleSearch
-    ? [
-        {
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: temp,
-          },
-        },
-        {
-          tools: [{ googleSearch: {} }],
-          generationConfig: { temperature: temp },
-        },
-      ]
-    : [
-        {
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: temp,
-          },
-        },
-      ];
-
-  let lastError = 'Network unreachable';
-  let lastStatusCode: number | undefined;
-
-  const tryModels = async (models: readonly string[]) => {
-    for (const model of models) {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        model
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-      for (const extraConfig of attemptConfigs) {
-        try {
-          const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: input.parts }],
-              ...extraConfig,
-            }),
-          });
-
-          if (response.ok) {
-            const payload = (await response.json()) as {
-              candidates?: Array<{
-                content?: { parts?: Array<{ text?: string }> };
-              }>;
-            };
-            const combinedText = (payload.candidates?.[0]?.content?.parts ?? [])
-              .map((p) => p.text ?? '')
-              .join('\n')
-              .trim();
-            if (combinedText) {
-              return { ok: true as const, text: combinedText, model };
-            }
-            lastError = `${model} returned an empty response`;
-            continue;
-          }
-
-          lastStatusCode = response.status;
-          lastError = `Code ${response.status} on ${model}`;
-          // 404 or 429: advance immediately to next model
-          if (response.status === 404 || response.status === 429) {
-            break;
-          }
-        } catch (err) {
-          lastError =
-            err instanceof Error ? err.message : 'Network connection error';
-          break;
-        }
-      }
-    }
-    return null;
-  };
-
-  const primaryHit = await tryModels(PRIMARY_FLASH_MODELS);
-  if (primaryHit) return primaryHit;
-
-  const discovered = await discoverFlashModels(apiKey);
-  if (discovered.length > 0) {
-    const fallbackHit = await tryModels(discovered);
-    if (fallbackHit) return fallbackHit;
-  }
-
-  return { ok: false, error: lastError, statusCode: lastStatusCode };
 }

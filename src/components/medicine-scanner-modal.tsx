@@ -52,8 +52,9 @@ export function MedicineScannerModal({
   onClose,
 }: MedicineScannerModalProps) {
   const router = useRouter();
-  const { displayName } = useAuth();
+  const { user, displayName } = useAuth();
   const { activeMemberId, seniorMode } = useFamily();
+  const userId = user?.id ?? null;
 
   const [previewUri, setPreviewUri] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -104,7 +105,11 @@ export function MedicineScannerModal({
       }
 
       setScanning(true);
-      const profile = await loadPatientProfile(displayName, activeMemberId);
+      const profile = await loadPatientProfile(
+        displayName,
+        activeMemberId,
+        userId
+      );
       const res = await identifyMedicineFromImage(
         asset.base64,
         asset.mimeType || 'image/jpeg',
@@ -135,9 +140,13 @@ export function MedicineScannerModal({
     setScanning(true);
     setScanError(null);
     setCameraVerdict(null);
-    const profile = await loadPatientProfile(displayName, activeMemberId);
+    const profile = await loadPatientProfile(
+      displayName,
+      activeMemberId,
+      userId
+    );
     const [res, outcome] = await Promise.all([
-      searchMedicineRealtime(sampleQuery, profile.allergies, 'en'),
+      searchMedicineRealtime(sampleQuery, profile.allergies, 'en', userId),
       searchMedicinesUniversal(sampleQuery, 'medicine'),
     ]);
     if (res.verdict) {
@@ -234,7 +243,12 @@ export function MedicineScannerModal({
             <View className="gap-3">
               <MedicineVerdictCard
                 verdict={cameraVerdict}
-                sourceLabel="MEDCHOICE Clinical Verdict"
+                sourceLabel={
+                  cameraVerdict.unreadable
+                    ? 'Unreadable Label'
+                    : 'MEDCHOICE Clinical Verdict'
+                }
+                onRetryScan={() => void handlePickImage(true)}
                 onFindDoctors={(condition) => {
                   onClose();
                   router.push({

@@ -8,7 +8,12 @@ import {
   loadClinicSetup,
   saveClinicSetup,
 } from '@/lib/doctor-portal';
-import { readJsonStore, writeJsonStore } from '@/lib/local-store';
+import {
+  readJsonStore,
+  readScopedJsonStore,
+  writeJsonStore,
+  writeScopedJsonStore,
+} from '@/lib/local-store';
 
 export type AppointmentStatus =
   | 'pending'
@@ -458,20 +463,21 @@ export async function loadPatientAppointments(
           historyAccessGranted: Boolean(row.history_access_granted),
           createdAt: String(row.created_at || new Date().toISOString()),
         }));
-        await writeJsonStore(PATIENT_APPOINTMENTS_KEY, mapped);
+        await writeScopedJsonStore(patientUserId, 'appointments', mapped);
         return mapped;
       }
     } catch {
-      // Fall back to cached AsyncStorage records for offline access
+      // Fall back to user-scoped AsyncStorage records for offline access
     }
   }
 
-  const stored = await readJsonStore<PatientAppointmentEntry[] | null>(
-    PATIENT_APPOINTMENTS_KEY,
+  if (!patientUserId?.trim()) return [];
+  const stored = await readScopedJsonStore<PatientAppointmentEntry[] | null>(
+    patientUserId,
+    'appointments',
     null
   );
-  if (Array.isArray(stored) && stored.length > 0) return stored;
-  return isSupabaseConfigured ? [] : DEFAULT_PATIENT_APPOINTMENTS;
+  return Array.isArray(stored) ? stored : [];
 }
 
 export async function isSlotAlreadyBooked(
@@ -828,11 +834,10 @@ export async function recordRecentMedicine(medicineId: string): Promise<void> {
 export async function loadConsentAuditLogs(
   patientUserId?: string | null
 ): Promise<ConsentAuditEntry[]> {
-  const scopedAuditKey = patientUserId
-    ? `${CONSENT_AUDIT_KEY}_${patientUserId}`
-    : CONSENT_AUDIT_KEY;
-  const stored = await readJsonStore<ConsentAuditEntry[] | null>(
-    scopedAuditKey,
+  if (!patientUserId?.trim()) return [];
+  const stored = await readScopedJsonStore<ConsentAuditEntry[] | null>(
+    patientUserId,
+    'consent_audit',
     null
   );
   const localLogs = Array.isArray(stored) ? stored : [];
@@ -848,8 +853,10 @@ export async function loadConsentAuditLogs(
           .limit(5),
         supabase
           .from('prescriptions')
-          .select('id, doctor_name, clinic_name, rx_code, issued_at')
-          .eq('patient_user_id', patientUserId)
+          .select(
+            'id, doctor_name, clinic_name, rx_code, issued_at, status, verified_by_doctor_id'
+          )
+          .or(`patient_user_id.eq.${patientUserId},patient_id.eq.${patientUserId}`)
           .order('issued_at', { ascending: false })
           .limit(5),
         supabase
@@ -879,13 +886,21 @@ export async function loadConsentAuditLogs(
       }
 
       for (const rx of rxRes.data ?? []) {
+        const isVerifiedRx =
+          rx.status === 'verified' && Boolean(rx.verified_by_doctor_id);
         remoteLogs.push({
           id: `rem-rx-${rx.id}`,
-          actor: `${String(rx.doctor_name || 'Verified Doctor')} (${String(
+          actor: `${String(rx.doctor_name || 'Doctor')} (${String(
             rx.clinic_name || 'Clinic'
           )})`,
-          action: `Issued QR-verified prescription (${String(rx.rx_code || 'Rx')})`,
-          expiryLabel: 'Saved to Health Vault',
+          action: isVerifiedRx
+            ? `Issued verified digital prescription (${String(rx.rx_code || 'Rx')})`
+            : `Prescription recorded (${String(rx.rx_code || 'Rx')} • ${String(
+                rx.status || 'generated'
+              )})`,
+          expiryLabel: isVerifiedRx
+            ? 'Verified in Health Vault'
+            : 'Unverified / Pending',
           timestamp: String(rx.issued_at || '').slice(0, 10) || 'Recent',
         });
       }
@@ -916,11 +931,10 @@ export async function appendConsentAuditLog(
   entry: Omit<ConsentAuditEntry, 'id' | 'timestamp'>,
   patientUserId?: string | null
 ): Promise<ConsentAuditEntry[]> {
-  const scopedAuditKey = patientUserId
-    ? `${CONSENT_AUDIT_KEY}_${patientUserId}`
-    : CONSENT_AUDIT_KEY;
-  const stored = await readJsonStore<ConsentAuditEntry[] | null>(
-    scopedAuditKey,
+  if (!patientUserId?.trim()) return [];
+  const stored = await readScopedJsonStore<ConsentAuditEntry[] | null>(
+    patientUserId,
+    'consent_audit',
     null
   );
   const current = Array.isArray(stored) ? stored : [];
@@ -933,7 +947,7 @@ export async function appendConsentAuditLog(
     }),
   };
   const next = [created, ...current].slice(0, 25);
-  await writeJsonStore(scopedAuditKey, next);
+  await writeScopedJsonStore(patientUserId, 'consent_audit', next);
   return next;
 }
 
@@ -1045,11 +1059,8 @@ export async function uploadDoctorCredentialFile(
       return { ok: false, publicUrl: null, error: uploadError.message };
     }
 
-    const { data: urlData } = supabase.storage
-      .from(DOCTOR_CREDENTIALS_BUCKET)
-      .getPublicUrl(path);
-
-    return { ok: true, publicUrl: urlData.publicUrl, error: null };
+    // Store relative path in DB instead of a permanent public URL
+    return { ok: true, publicUrl: path, error: null };
   } catch (err) {
     return {
       ok: false,
@@ -1124,7 +1135,6 @@ export async function submitDoctorApplicationToSupabase(input: {
   await supabase
     .from('profiles')
     .update({
-      role: input.partnerRole,
       full_name: input.fullName.trim(),
       updated_at: new Date().toISOString(),
     })

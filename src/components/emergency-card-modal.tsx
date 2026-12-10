@@ -1,5 +1,7 @@
 import {
   AlertOctagon,
+  AlertTriangle,
+  CheckCircle2,
   Droplets,
   HeartPulse,
   PhoneCall,
@@ -12,7 +14,8 @@ import { Linking, Modal, Pressable, ScrollView, Text, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { SurfaceCard, THEME_COLORS } from '@/components/carevault-ui';
-import type { FamilyMember } from '@/context/family-context';
+import { type FamilyMember, useOptionalFamily } from '@/context/family-context';
+import { formatReadableDate } from '@/lib/health-locker';
 
 interface EmergencyCardModalProps {
   visible: boolean;
@@ -27,7 +30,16 @@ export function EmergencyCardModal({
   member,
   allergies,
 }: EmergencyCardModalProps) {
+  const family = useOptionalFamily();
+  const hasPhone = Boolean(member.emergencyPhone?.trim());
+  const bloodGroupDisplay = member.bloodGroup?.trim() || 'Unknown';
+  const contactNameDisplay =
+    member.emergencyContactName?.trim() || 'Not provided';
+  const contactPhoneDisplay = member.emergencyPhone?.trim() || 'Not provided';
+  const ageDisplay = member.age > 0 ? String(member.age) : 'Unknown';
+
   function callNumber(phone: string) {
+    if (!phone.trim()) return;
     void Linking.openURL(`tel:${phone.replace(/\s+/g, '')}`);
   }
 
@@ -57,11 +69,41 @@ export function EmergencyCardModal({
         </View>
 
         <ScrollView contentContainerClassName="p-4 gap-3.5">
-          {/* Offline Availability Indicator */}
-          <View className="bg-white/10 border border-white/20 rounded-xl px-3.5 py-2 flex-row items-center justify-between">
+          {/* Offline Availability & User Verification Status */}
+          <View className="bg-white/10 border border-white/20 rounded-xl px-3.5 py-2.5 gap-2">
             <Text className="text-sm font-bold text-mint">
               Offline Cached • Zero-Network Emergency Access Ready
             </Text>
+            <View
+              className={`rounded-lg px-3 py-1.5 flex-row items-center gap-2 self-start ${
+                member.isEmergencyVerified
+                  ? 'bg-emerald-500/20 border border-emerald-400/40'
+                  : 'bg-amber-500/20 border border-amber-400/40'
+              }`}
+            >
+              {member.isEmergencyVerified ? (
+                <CheckCircle2 size={16} color="#6EE7B7" />
+              ) : (
+                <AlertTriangle size={16} color="#FCD34D" />
+              )}
+              <Text
+                className={`text-sm font-bold ${
+                  member.isEmergencyVerified
+                    ? 'text-emerald-200'
+                    : 'text-amber-200'
+                }`}
+              >
+                {member.isEmergencyVerified
+                  ? `Verified by User${
+                      member.emergencyVerifiedAt
+                        ? ` (${formatReadableDate(
+                            member.emergencyVerifiedAt.split('T')[0]
+                          )})`
+                        : ''
+                    }`
+                  : 'Unverified — Please Confirm Details'}
+              </Text>
+            </View>
           </View>
 
           {/* Active Member Identity + Blood Group */}
@@ -73,10 +115,10 @@ export function EmergencyCardModal({
                 </View>
                 <View className="flex-1">
                   <Text className="text-2xl font-extrabold text-navy">
-                    {member.fullName}
+                    {member.fullName.trim() || 'Name not provided'}
                   </Text>
                   <Text className="text-lg font-medium text-slate-700">
-                    {member.relation} • Age {member.age}
+                    {member.relation} • Age {ageDisplay}
                   </Text>
                 </View>
               </View>
@@ -84,8 +126,8 @@ export function EmergencyCardModal({
               <View className="bg-allergy-bg border-2 border-allergy-border rounded-2xl px-4 py-2 items-center">
                 <View className="flex-row items-center gap-1">
                   <Droplets size={18} color={THEME_COLORS.warningText} />
-                  <Text className="text-2xl font-extrabold text-allergy-text">
-                    {member.bloodGroup}
+                  <Text className="text-xl font-extrabold text-allergy-text">
+                    {bloodGroupDisplay}
                   </Text>
                 </View>
                 <Text className="text-base font-semibold text-allergy-text">
@@ -106,7 +148,7 @@ export function EmergencyCardModal({
             <Text className="text-[20px] font-bold text-allergy-text leading-7">
               {allergies.length > 0
                 ? allergies.join('  •  ')
-                : 'No allergies recorded'}
+                : 'Not provided — update in Profile if applicable'}
             </Text>
           </View>
 
@@ -121,9 +163,23 @@ export function EmergencyCardModal({
             <Text className="text-[20px] font-semibold text-soft-orange-text leading-7">
               {member.chronicConditions.length > 0
                 ? member.chronicConditions.join('  •  ')
-                : 'None listed'}
+                : 'Not provided'}
             </Text>
           </View>
+
+          {/* Explicit Confirmation Action */}
+          {!member.isEmergencyVerified && family ? (
+            <Pressable
+              onPress={() => void family.confirmEmergencyDetails(member.id)}
+              accessibilityRole="button"
+              className="min-h-[54px] bg-emerald-500 rounded-2xl px-5 flex-row items-center justify-center gap-2.5 active:opacity-90"
+            >
+              <CheckCircle2 size={22} color="#06281E" />
+              <Text className="text-lg font-extrabold text-[#06281E]">
+                Confirm Emergency Details
+              </Text>
+            </Pressable>
+          ) : null}
 
           {/* Emergency Contact Card */}
           <SurfaceCard className="gap-3">
@@ -131,21 +187,29 @@ export function EmergencyCardModal({
               Emergency Contact
             </Text>
             <Text className="text-[20px] font-bold text-navy">
-              {member.emergencyContactName}
+              {contactNameDisplay}
             </Text>
             <Text className="text-lg text-slate-700">
-              {member.emergencyPhone}
+              {contactPhoneDisplay}
             </Text>
 
-            <Pressable
-              onPress={() => callNumber(member.emergencyPhone)}
-              className="min-h-[58px] bg-primary rounded-2xl px-5 flex-row items-center justify-center gap-3 active:opacity-90"
-            >
-              <PhoneCall size={22} color="#102A56" />
-              <Text className="text-[19px] font-extrabold text-navy">
-                Call Emergency Contact
-              </Text>
-            </Pressable>
+            {hasPhone ? (
+              <Pressable
+                onPress={() => callNumber(member.emergencyPhone)}
+                className="min-h-[58px] bg-primary rounded-2xl px-5 flex-row items-center justify-center gap-3 active:opacity-90"
+              >
+                <PhoneCall size={22} color="#102A56" />
+                <Text className="text-[19px] font-extrabold text-navy">
+                  Call Emergency Contact
+                </Text>
+              </Pressable>
+            ) : (
+              <View className="min-h-[50px] bg-slate-100 rounded-2xl px-4 items-center justify-center">
+                <Text className="text-base font-semibold text-slate-600">
+                  Add an emergency contact phone number in Profile
+                </Text>
+              </View>
+            )}
 
             <Pressable
               onPress={() => callNumber('112')}

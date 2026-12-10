@@ -1,6 +1,11 @@
-import { readJsonStore, writeJsonStore } from '@/lib/local-store';
+import { readScopedJsonStore, writeScopedJsonStore } from '@/lib/local-store';
 import { FALLBACK_MEDICINES } from '@/lib/medicines';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  DEFAULT_SIGNED_URL_TTL_SECONDS,
+  HEALTH_RECORDS_BUCKET,
+  isSupabaseConfigured,
+  supabase,
+} from '@/lib/supabase';
 
 export interface TimelineMedicinePill {
   name: string;
@@ -34,6 +39,29 @@ export type VerificationSource =
   | 'verified_doctor'
   | 'user_upload';
 
+export type PrescriptionVerificationStatus =
+  | 'generated'
+  | 'pending_verification'
+  | 'verified'
+  | 'rejected';
+
+export interface BackendPrescriptionQrCheck {
+  found: boolean;
+  verified: boolean;
+  offlineOrError: boolean;
+  status: PrescriptionVerificationStatus | 'not_found' | 'unverified_offline';
+  rxCode: string;
+  verificationId?: string | null;
+  verificationToken?: string | null;
+  doctorName?: string | null;
+  doctorRegNo?: string | null;
+  clinicName?: string | null;
+  verifiedByDoctorId?: string | null;
+  verifiedAt?: string | null;
+  issuedAt?: string | null;
+  message: string;
+}
+
 export interface PatientVitals {
   heartRate: string;
   bloodPressure: string;
@@ -57,6 +85,10 @@ export interface HealthDocument {
   mimeType: string;
   summaryText: string;
   verificationId?: string;
+  verificationToken?: string | null;
+  prescriptionStatus?: PrescriptionVerificationStatus;
+  verifiedByDoctorId?: string | null;
+  verifiedAt?: string | null;
   doctorName?: string;
   doctorRegNumber?: string;
   diagnosisText?: string;
@@ -64,6 +96,29 @@ export interface HealthDocument {
   adviceText?: string;
   pdfUrl?: string | null;
   jpgUrl?: string | null;
+}
+
+export function isDocumentVerifiedDoctorRx(
+  doc: Pick<HealthDocument, 'prescriptionStatus' | 'verifiedByDoctorId'>
+): boolean {
+  return (
+    doc.prescriptionStatus === 'verified' &&
+    Boolean(doc.verifiedByDoctorId && doc.verifiedByDoctorId.trim())
+  );
+}
+
+export function normalizePrescriptionStatus(
+  raw: unknown
+): PrescriptionVerificationStatus {
+  if (
+    raw === 'generated' ||
+    raw === 'pending_verification' ||
+    raw === 'verified' ||
+    raw === 'rejected'
+  ) {
+    return raw;
+  }
+  return 'generated';
 }
 
 export interface BookedDoctorAccess {
@@ -83,152 +138,24 @@ export interface PatientProfileData {
   allergies: string[];
 }
 
-const PROFILE_STORAGE_KEY = 'carevault_patient_profile_v1';
-const DOCTOR_ACCESS_STORAGE_KEY = 'carevault_doctor_access_v1';
-const MEDICAL_HISTORY_STORAGE_KEY = 'carevault_medical_history_v1';
-const HEALTH_DOCUMENTS_STORAGE_KEY = 'carevault_health_documents_v1';
-const LOCKER_PIN_STORAGE_KEY = 'carevault_locker_pin_v1';
-const PATIENT_VITALS_STORAGE_KEY = 'carevault_patient_vitals_v1';
+const PROFILE_SCOPE = 'profile';
+const DOCTOR_ACCESS_SCOPE = 'doctor_access';
+const MEDICAL_HISTORY_SCOPE = 'history';
+const HEALTH_DOCUMENTS_SCOPE = 'records';
+const LOCKER_PIN_SCOPE = 'locker_pin';
+const PATIENT_VITALS_SCOPE = 'vitals';
 
-function scopedKey(base: string, memberId?: string | null): string {
-  if (!memberId || memberId === 'self') return base;
-  return `${base}_${memberId}`;
+function resolveMemberScope(memberId?: string | null): string {
+  return memberId?.trim() || 'self';
 }
 
-const MEMBER_DEFAULT_PROFILES: Record<string, PatientProfileData> = {
-  mom: {
-    name: 'Sunita Sharma',
-    phone: '+91 98765 11102',
-    bloodGroup: 'B+',
-    emergencyContact: 'Aarav Sharma (Son) • +91 98765 43210',
-    allergies: ['Ibuprofen', 'Aspirin'],
-  },
-  dad: {
-    name: 'Rajesh Sharma',
-    phone: '+91 98765 11103',
-    bloodGroup: 'A+',
-    emergencyContact: 'Aarav Sharma (Son) • +91 98765 43210',
-    allergies: ['Sulfa drugs'],
-  },
-  grandmother: {
-    name: 'Kamala Devi',
-    phone: '+91 98765 11104',
-    bloodGroup: 'O+',
-    emergencyContact: 'Aarav Sharma (Grandson) • +91 98765 43210',
-    allergies: ['Penicillin', 'Shellfish'],
-  },
-};
+const MEMBER_DEFAULT_PROFILES: Record<string, PatientProfileData> = {};
 
-const MEMBER_DEFAULT_HISTORY: Record<string, MedicalHistoryEntry[]> = {
-  mom: [
-    {
-      id: 'mom-hist-1',
-      conditionName: 'Type 2 Diabetes & Bone Density Review',
-      diagnosedDate: '2026-11-18',
-      medicinesUsed: [{ name: 'Shelcal 500', medicineId: 'shelcal-500' }],
-      doctorNotes:
-        'Dr. Meera Nair: Morning fasting sugar stable at 108 mg/dL. Continue daily Calcium + Vitamin D3 after lunch.',
-    },
-  ],
-  dad: [
-    {
-      id: 'dad-hist-1',
-      conditionName: 'Acid Reflux & Evening Heartburn',
-      diagnosedDate: '2026-11-10',
-      medicinesUsed: [{ name: 'Pan-D', medicineId: 'pan-d' }],
-      doctorNotes:
-        'Dr. Arvind Kulkarni: Take Pan-D before breakfast. Keep dinner light before 8 PM.',
-    },
-  ],
-  grandmother: [
-    {
-      id: 'gm-hist-1',
-      conditionName: 'Seasonal Dust Allergy & Joint Stiffness',
-      diagnosedDate: '2026-11-24',
-      medicinesUsed: [
-        { name: 'Cetirizine 10mg', medicineId: 'cetirizine-10' },
-        { name: 'Dolo 650', medicineId: 'dolo-650' },
-      ],
-      doctorNotes:
-        'Dr. Meera Nair: Cetirizine 10 mg at bedtime for sneezing; Dolo 650 only when knee pain flares.',
-    },
-  ],
-};
+const MEMBER_DEFAULT_HISTORY: Record<string, MedicalHistoryEntry[]> = {};
 
-const MEMBER_DEFAULT_DOCS: Record<string, HealthDocument[]> = {
-  mom: [
-    {
-      id: 'mom-doc-1',
-      title: 'Fasting Blood Sugar & HbA1c Report',
-      category: 'Lab Reports',
-      issuerName: 'Metropolis Diagnostic Lab',
-      documentDate: '2026-11-18',
-      sourceType: 'diagnostic_lab',
-      fileUrl: null,
-      mimeType: 'application/pdf',
-      summaryText:
-        'Fasting Glucose: 108 mg/dL • HbA1c: 6.4% • Vitamin D: 34 ng/mL (Normal).',
-    },
-  ],
-  dad: [
-    {
-      id: 'dad-doc-1',
-      title: 'Cardiology ECG & Lipid Panel',
-      category: 'Lab Reports',
-      issuerName: 'Metro Heart & Health Center',
-      documentDate: '2026-11-08',
-      sourceType: 'diagnostic_lab',
-      fileUrl: null,
-      mimeType: 'application/pdf',
-      summaryText:
-        'Normal sinus rhythm on ECG. Total Cholesterol: 178 mg/dL • LDL: 96 mg/dL.',
-    },
-  ],
-  grandmother: [
-    {
-      id: 'gm-doc-1',
-      title: 'Knee X-Ray & Geriatric Prescription',
-      category: 'Scans',
-      issuerName: 'Sunrise Care Polyclinic',
-      documentDate: '2026-11-24',
-      sourceType: 'verified_doctor',
-      fileUrl: null,
-      mimeType: 'application/pdf',
-      summaryText:
-        'Mild age-related knee joint changes. Advised warm compress and gentle morning walks.',
-    },
-  ],
-};
+const MEMBER_DEFAULT_DOCS: Record<string, HealthDocument[]> = {};
 
-const MEMBER_DEFAULT_VITALS: Record<string, PatientVitals> = {
-  mom: {
-    heartRate: '76 bpm',
-    bloodPressure: '126/80',
-    bodyTemp: '98.2 °F',
-    spo2: '98%',
-    bloodSugar: '108 mg/dL',
-    bmi: '24.6',
-    recordedAt: '18 Nov 2026',
-  },
-  dad: {
-    heartRate: '71 bpm',
-    bloodPressure: '134/84',
-    bodyTemp: '98.5 °F',
-    spo2: '98%',
-    bloodSugar: '102 mg/dL',
-    bmi: '25.1',
-    recordedAt: '10 Nov 2026',
-  },
-  grandmother: {
-    heartRate: '78 bpm',
-    bloodPressure: '130/82',
-    bodyTemp: '98.1 °F',
-    spo2: '97%',
-    bloodSugar: '112 mg/dL',
-    bmi: '22.8',
-    recordedAt: '24 Nov 2026',
-  },
-};
+const MEMBER_DEFAULT_VITALS: Record<string, PatientVitals> = {};
 
 export const VAULT_FOLDERS: VaultFolder[] = [
   'X-Ray',
@@ -302,16 +229,17 @@ export async function loadPatientVitals(
   memberId?: string | null,
   patientId?: string | null
 ): Promise<PatientVitals> {
-  const userScope = patientId && (!memberId || memberId === 'self')
-    ? `${patientId}_${memberId || 'self'}`
-    : memberId;
-  const stored = await readJsonStore<PatientVitals | null>(
-    scopedKey(PATIENT_VITALS_STORAGE_KEY, userScope),
-    null
+  if (!patientId?.trim()) return EMPTY_PATIENT_VITALS;
+  const memberScope = resolveMemberScope(memberId);
+  const stored = await readScopedJsonStore<PatientVitals | null>(
+    patientId,
+    PATIENT_VITALS_SCOPE,
+    null,
+    memberScope
   );
   if (stored && stored.recordedAt) return stored;
 
-  if (isSupabaseConfigured && patientId && (!memberId || memberId === 'self')) {
+  if (isSupabaseConfigured && memberScope === 'self') {
     try {
       const { data, error } = await supabase
         .from('patient_vitals')
@@ -336,9 +264,11 @@ export async function loadPatientVitals(
                 : 'Just now')
           ),
         };
-        await writeJsonStore(
-          scopedKey(PATIENT_VITALS_STORAGE_KEY, userScope),
-          remote
+        await writeScopedJsonStore(
+          patientId,
+          PATIENT_VITALS_SCOPE,
+          remote,
+          memberScope
         );
         return remote;
       }
@@ -355,12 +285,16 @@ export async function savePatientVitals(
   memberId?: string | null,
   patientId?: string | null
 ): Promise<void> {
-  const userScope = patientId && (!memberId || memberId === 'self')
-    ? `${patientId}_${memberId || 'self'}`
-    : memberId;
-  await writeJsonStore(scopedKey(PATIENT_VITALS_STORAGE_KEY, userScope), vitals);
+  if (!patientId?.trim()) return;
+  const memberScope = resolveMemberScope(memberId);
+  await writeScopedJsonStore(
+    patientId,
+    PATIENT_VITALS_SCOPE,
+    vitals,
+    memberScope
+  );
 
-  if (isSupabaseConfigured && patientId && (!memberId || memberId === 'self')) {
+  if (isSupabaseConfigured && memberScope === 'self') {
     try {
       await supabase.from('patient_vitals').upsert(
         {
@@ -393,140 +327,18 @@ export function resolveMedicineId(name: string): string | undefined {
   return match?.id;
 }
 
-export const SAMPLE_MEDICAL_HISTORY: MedicalHistoryEntry[] = [
-  {
-    id: 'hist-1',
-    conditionName: 'Seasonal Viral Fever & Throat Soreness',
-    diagnosedDate: '2026-11-28',
-    medicinesUsed: [
-      { name: 'Dolo 650', medicineId: 'dolo-650' },
-      { name: 'Cetirizine 10mg', medicineId: 'cetirizine-10' },
-    ],
-    doctorNotes:
-      'Dr. Meera Nair (Sunrise Care Polyclinic): Rest for 3 days, drink warm fluids, and take Dolo 650 only when temperature crosses 100°F.',
-  },
-  {
-    id: 'hist-2',
-    conditionName: 'Acid Reflux & Morning Bloating (GERD)',
-    diagnosedDate: '2026-10-14',
-    medicinesUsed: [{ name: 'Pan-D', medicineId: 'pan-d' }],
-    doctorNotes:
-      'Dr. Arvind Kulkarni (DigestCare Clinic): Take 1 capsule 30 minutes before breakfast for 14 days. Avoid spicy late-night dinners.',
-  },
-  {
-    id: 'hist-3',
-    conditionName: 'Bacterial Sinus & Ear Infection',
-    diagnosedDate: '2026-08-22',
-    medicinesUsed: [
-      { name: 'Augmentin 625', medicineId: 'augmentin-625' },
-      { name: 'Dolo 650', medicineId: 'dolo-650' },
-    ],
-    doctorNotes:
-      'Dr. Kavita Rao (ClearBreath ENT): Completed full 5-day antibiotic course after meals. Symptoms resolved completely.',
-  },
-  {
-    id: 'hist-4',
-    conditionName: 'Vitamin D3 & Calcium Deficiency Check',
-    diagnosedDate: '2026-06-05',
-    medicinesUsed: [{ name: 'Shelcal 500', medicineId: 'shelcal-500' }],
-    doctorNotes:
-      'Routine annual wellness checkup. Advised 1 tablet daily after lunch with 15 minutes of morning sunlight.',
-  },
-];
+export const SAMPLE_MEDICAL_HISTORY: MedicalHistoryEntry[] = [];
 
-export const SAMPLE_HEALTH_DOCUMENTS: HealthDocument[] = [
-  {
-    id: 'doc-cbc-1',
-    title: 'Complete Blood Count (CBC) & HbA1c',
-    category: 'Lab Reports',
-    issuerName: 'Metropolis Diagnostic Lab',
-    documentDate: '2026-11-26',
-    sourceType: 'diagnostic_lab',
-    fileUrl: null,
-    mimeType: 'application/pdf',
-    summaryText:
-      'Hemoglobin: 13.8 g/dL (Normal) • WBC: 7,200 /µL • Platelets: 2.4 Lakh/µL • HbA1c: 5.9% (Good glycemic control).',
-  },
-  {
-    id: 'doc-rx-2',
-    title: 'Dr. Meera Nair Digital Prescription',
-    category: 'Prescriptions',
-    issuerName: 'Sunrise Care Polyclinic',
-    documentDate: '2026-11-28',
-    sourceType: 'verified_doctor',
-    fileUrl: null,
-    mimeType: 'application/pdf',
-    verificationId: 'MC-RX-2026-4821',
-    doctorName: 'Dr. Meera Nair',
-    doctorRegNumber: 'NMC-2016-44120',
-    diagnosisText: 'Seasonal Viral Fever & Throat Soreness',
-    prescribedItems: [
-      { name: 'Dolo 650', dosage: '1-0-1 After Food (max 3/day for fever)' },
-      { name: 'Cetirizine 10mg', dosage: '0-0-1 At Bedtime for 5 Days' },
-    ],
-    adviceText: 'Warm fluids and rest. Follow-up after 5 days if fever persists.',
-    summaryText:
-      '1) Dolo 650 mg — SOS for fever after meals (max 3/day)\n2) Cetirizine 10 mg — 1 tablet at bedtime for 5 days\nFollow-up after 5 days if fever persists.',
-  },
-  {
-    id: 'doc-scan-3',
-    title: 'Chest X-Ray (PA View) Scan',
-    category: 'Scans',
-    issuerName: 'Apollo Diagnostics & Imaging',
-    documentDate: '2026-09-12',
-    sourceType: 'diagnostic_lab',
-    fileUrl: null,
-    mimeType: 'application/pdf',
-    summaryText:
-      'Clear lung fields bilaterally. Normal cardiac silhouette and costophrenic angles. No active pulmonary consolidation seen.',
-  },
-  {
-    id: 'doc-thyroid-4',
-    title: 'Thyroid Profile (TSH, T3, T4)',
-    category: 'Lab Reports',
-    issuerName: 'Uploaded by Patient',
-    documentDate: '2026-07-03',
-    sourceType: 'user_upload',
-    fileUrl: null,
-    mimeType: 'application/pdf',
-    summaryText:
-      'TSH: 2.8 mIU/L (Normal range 0.4 – 4.2) • Free T4: 1.2 ng/dL • Free T3: 3.1 pg/mL.',
-  },
-];
+export const SAMPLE_HEALTH_DOCUMENTS: HealthDocument[] = [];
 
-export const DEFAULT_BOOKED_DOCTORS: BookedDoctorAccess[] = [
-  {
-    id: 'doc-meera-nair',
-    doctorName: 'Dr. Meera Nair',
-    specialty: 'General Medicine',
-    clinicName: 'Sunrise Care Polyclinic',
-    appointmentLabel: 'Today, 10:30 AM',
-    hasAccess: true,
-  },
-  {
-    id: 'doc-arvind-kulkarni',
-    doctorName: 'Dr. Arvind Kulkarni',
-    specialty: 'Gastroenterology',
-    clinicName: 'DigestCare Specialty Clinic',
-    appointmentLabel: 'Upcoming Visit',
-    hasAccess: true,
-  },
-  {
-    id: 'doc-rohan-deshmukh',
-    doctorName: 'Dr. Rohan Deshmukh',
-    specialty: 'Cardiology',
-    clinicName: 'Metro Heart & Health Center',
-    appointmentLabel: 'Past Visit',
-    hasAccess: false,
-  },
-];
+export const DEFAULT_BOOKED_DOCTORS: BookedDoctorAccess[] = [];
 
 export const DEFAULT_PATIENT_PROFILE: PatientProfileData = {
-  name: 'Aarav Sharma',
-  phone: '+91 98765 43210',
-  bloodGroup: 'O+',
-  emergencyContact: 'Ananya Sharma (Daughter) • +91 98200 11223',
-  allergies: ['Penicillin', 'Sulfa drugs', 'Peanuts'],
+  name: '',
+  phone: '',
+  bloodGroup: '',
+  emergencyContact: '',
+  allergies: [],
 };
 
 export function formatReadableDate(isoDate: string): string {
@@ -543,24 +355,264 @@ export function generateOneTimePin(): string {
   return String(Math.floor(100000 + Math.random() * 900000));
 }
 
+export interface LockerPinDetails {
+  pin: string;
+  expiresAt: string | null;
+}
+
+const LOCKER_PIN_META_SCOPE = 'locker_pin_meta_v1';
+
+export async function loadLockerPinDetails(
+  memberId?: string | null,
+  patientId?: string | null
+): Promise<LockerPinDetails> {
+  if (!patientId?.trim()) return { pin: '', expiresAt: null };
+  const memberScope = resolveMemberScope(memberId);
+  const meta = await readScopedJsonStore<LockerPinDetails | null>(
+    patientId,
+    LOCKER_PIN_META_SCOPE,
+    null,
+    memberScope
+  );
+  if (meta && /^\d{6}$/.test(meta.pin)) {
+    return meta;
+  }
+  const existing = await readScopedJsonStore<string | null>(
+    patientId,
+    LOCKER_PIN_SCOPE,
+    null,
+    memberScope
+  );
+  if (existing === '') {
+    return { pin: '', expiresAt: null };
+  }
+  if (existing && /^\d{6}$/.test(existing)) {
+    return { pin: existing, expiresAt: null };
+  }
+  return { pin: '', expiresAt: null };
+}
+
 export async function loadOrCreateLockerPin(
-  memberId?: string | null
+  memberId?: string | null,
+  patientId?: string | null
 ): Promise<string> {
-  const key = scopedKey(LOCKER_PIN_STORAGE_KEY, memberId);
-  const existing = await readJsonStore<string | null>(key, null);
+  if (!patientId?.trim()) return '';
+  const memberScope = resolveMemberScope(memberId);
+  const existing = await readScopedJsonStore<string | null>(
+    patientId,
+    LOCKER_PIN_SCOPE,
+    null,
+    memberScope
+  );
   if (existing && /^\d{6}$/.test(existing)) {
     return existing;
   }
   const fresh = generateOneTimePin();
-  await writeJsonStore(key, fresh);
+  await writeScopedJsonStore(patientId, LOCKER_PIN_SCOPE, fresh, memberScope);
   return fresh;
 }
 
 export async function saveLockerPin(
   pin: string,
-  memberId?: string | null
+  memberId?: string | null,
+  patientId?: string | null,
+  scopedDoctorId?: string | null
+): Promise<string | null> {
+  if (!patientId?.trim()) return null;
+  const memberScope = resolveMemberScope(memberId);
+  const expiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+  await Promise.all([
+    writeScopedJsonStore(patientId, LOCKER_PIN_SCOPE, pin, memberScope),
+    writeScopedJsonStore(
+      patientId,
+      LOCKER_PIN_META_SCOPE,
+      { pin, expiresAt },
+      memberScope
+    ),
+  ]);
+  if (isSupabaseConfigured && /^\d{6}$/.test(pin)) {
+    try {
+      await supabase.from('doctor_pin_sessions').insert({
+        patient_id: patientId,
+        pin_code: pin,
+        scoped_doctor_id: scopedDoctorId ?? null,
+        expires_at: expiresAt,
+        revoked_at: null,
+      });
+    } catch {
+      // Saved locally
+    }
+  }
+  return expiresAt;
+}
+
+export interface RedeemPinResult {
+  ok: boolean;
+  patientId: string | null;
+  patientName?: string;
+  bloodGroup?: string | null;
+  age?: number | null;
+  allergies?: string[];
+  expiresAt?: string;
+  error?: string;
+}
+
+export async function redeemDoctorPinSession(
+  pin: string,
+  doctorUserId?: string | null
+): Promise<RedeemPinResult> {
+  if (!isSupabaseConfigured || !doctorUserId || !/^\d{6}$/.test(pin.trim())) {
+    return {
+      ok: false,
+      patientId: null,
+      error: 'Valid 6-digit PIN and signed-in verified doctor account required.',
+    };
+  }
+  try {
+    const { data, error } = await supabase.rpc('redeem_doctor_pin', {
+      p_pin_code: pin.trim(),
+    });
+
+    if (error || !data) {
+      return {
+        ok: false,
+        patientId: null,
+        error:
+          error?.message ||
+          'PIN verification rejected by backend authorization policy.',
+      };
+    }
+
+    const row = data as Record<string, unknown>;
+    if (!row.ok || !row.patient_id) {
+      return {
+        ok: false,
+        patientId: null,
+        error: String(
+          row.error || 'Invalid, expired, revoked, or already-claimed PIN.'
+        ),
+      };
+    }
+
+    return {
+      ok: true,
+      patientId: String(row.patient_id),
+      patientName: row.patient_name ? String(row.patient_name) : 'Patient',
+      bloodGroup: row.blood_group ? String(row.blood_group) : null,
+      age: typeof row.age === 'number' ? row.age : null,
+      allergies: Array.isArray(row.allergies)
+        ? row.allergies.map(String)
+        : [],
+      expiresAt: row.expires_at ? String(row.expires_at) : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      patientId: null,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Network error while verifying Doctor PIN.',
+    };
+  }
+}
+
+export async function revokeDoctorPinAndConsent(
+  patientId?: string | null,
+  memberId?: string | null,
+  doctorId?: string | null
 ): Promise<void> {
-  await writeJsonStore(scopedKey(LOCKER_PIN_STORAGE_KEY, memberId), pin);
+  if (!patientId?.trim()) return;
+  const memberScope = resolveMemberScope(memberId);
+  await Promise.all([
+    writeScopedJsonStore(patientId, LOCKER_PIN_SCOPE, '', memberScope),
+    writeScopedJsonStore(
+      patientId,
+      LOCKER_PIN_META_SCOPE,
+      { pin: '', expiresAt: null },
+      memberScope
+    ),
+  ]);
+  if (isSupabaseConfigured) {
+    try {
+      await supabase.rpc('revoke_doctor_pin_and_consent', {
+        p_doctor_id: doctorId ?? null,
+      });
+    } catch {
+      // Cleared locally
+    }
+  }
+}
+
+export async function doctorFetchConsentedRecords(
+  patientId: string
+): Promise<{
+  ok: boolean;
+  error?: string;
+  patientName?: string;
+  age?: number | null;
+  bloodGroup?: string | null;
+  allergies?: string[];
+  vitals?: PatientVitals;
+  history: MedicalHistoryEntry[];
+  documents: HealthDocument[];
+}> {
+  if (!isSupabaseConfigured || !patientId.trim()) {
+    return { ok: false, error: 'Backend connection required.', history: [], documents: [] };
+  }
+  try {
+    const { data, error } = await supabase.rpc(
+      'doctor_get_consented_patient_records',
+      { p_patient_id: patientId }
+    );
+    if (error || !data) {
+      return {
+        ok: false,
+        error: error?.message || 'Active patient consent or valid Doctor PIN required.',
+        history: [],
+        documents: [],
+      };
+    }
+    const payload = data as Record<string, unknown>;
+    const prof = (payload.profile ?? {}) as Record<string, unknown>;
+    const rawVitals = (payload.vitals ?? null) as Record<string, unknown> | null;
+    const rawHistory = Array.isArray(payload.medical_history)
+      ? payload.medical_history
+      : [];
+    const rawDocs = Array.isArray(payload.health_documents)
+      ? payload.health_documents
+      : [];
+
+    const vitals: PatientVitals | undefined = rawVitals
+      ? {
+          heartRate: String(rawVitals.heart_rate || '--'),
+          bloodPressure: String(rawVitals.blood_pressure || '--'),
+          bodyTemp: String(rawVitals.body_temp || '--'),
+          spo2: String(rawVitals.spo2 || '--'),
+          bloodSugar: String(rawVitals.blood_sugar || '--'),
+          bmi: String(rawVitals.bmi || '--'),
+          recordedAt: String(rawVitals.recorded_label || 'Recorded'),
+        }
+      : undefined;
+
+    return {
+      ok: true,
+      patientName: String(prof.full_name || 'Patient'),
+      age: typeof prof.age === 'number' ? prof.age : null,
+      bloodGroup: prof.blood_group ? String(prof.blood_group) : null,
+      allergies: Array.isArray(prof.allergies) ? prof.allergies.map(String) : [],
+      vitals,
+      history: rawHistory.map((r) => normalizeHistoryRow(r as Record<string, unknown>)),
+      documents: rawDocs.map((d) => normalizeDocumentRow(d as Record<string, unknown>)),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to fetch consented records.',
+      history: [],
+      documents: [],
+    };
+  }
 }
 
 function normalizeHistoryRow(row: Record<string, unknown>): MedicalHistoryEntry {
@@ -590,9 +642,10 @@ function normalizeDocumentRow(row: Record<string, unknown>): HealthDocument {
       : 'Lab Reports';
 
   const sourceRaw = String(row.source_type ?? 'user_upload');
+  // Patient-uploaded health_documents rows are never authoritatively verified doctor Rx
   const sourceType: VerificationSource =
-    sourceRaw === 'diagnostic_lab' || sourceRaw === 'verified_doctor'
-      ? sourceRaw
+    category !== 'Prescriptions' && sourceRaw === 'diagnostic_lab'
+      ? 'diagnostic_lab'
       : 'user_upload';
 
   return {
@@ -602,6 +655,8 @@ function normalizeDocumentRow(row: Record<string, unknown>): HealthDocument {
     issuerName: String(row.issuer_name ?? row.lab_name ?? 'Uploaded by You'),
     documentDate: String(row.document_date ?? new Date().toISOString().split('T')[0]),
     sourceType,
+    prescriptionStatus: category === 'Prescriptions' ? 'generated' : undefined,
+    verifiedByDoctorId: null,
     fileUrl: typeof row.file_url === 'string' ? row.file_url : null,
     mimeType: String(row.mime_type ?? 'application/pdf'),
     summaryText: String(
@@ -615,7 +670,10 @@ export async function fetchMedicalHistory(
   patientId?: string | null,
   memberId?: string | null
 ): Promise<MedicalHistoryEntry[]> {
-  if (isSupabaseConfigured && patientId && (!memberId || memberId === 'self')) {
+  if (!patientId?.trim()) return [];
+  const memberScope = resolveMemberScope(memberId);
+
+  if (isSupabaseConfigured && memberScope === 'self') {
     try {
       const { data, error } = await supabase
         .from('medical_history')
@@ -624,27 +682,29 @@ export async function fetchMedicalHistory(
         .order('diagnosed_date', { ascending: false });
 
       if (!error && data && data.length > 0) {
-        return data.map((row) =>
+        const remote = data.map((row) =>
           normalizeHistoryRow(row as Record<string, unknown>)
         );
+        await writeScopedJsonStore(
+          patientId,
+          MEDICAL_HISTORY_SCOPE,
+          remote,
+          memberScope
+        );
+        return remote;
       }
     } catch {
-      // Fallback to shared AsyncStorage timeline.
+      // Fallback to user-scoped AsyncStorage timeline.
     }
   }
 
-  const stored = await readJsonStore<MedicalHistoryEntry[] | null>(
-    scopedKey(MEDICAL_HISTORY_STORAGE_KEY, memberId),
-    null
+  const stored = await readScopedJsonStore<MedicalHistoryEntry[] | null>(
+    patientId,
+    MEDICAL_HISTORY_SCOPE,
+    null,
+    memberScope
   );
-  const defaultList =
-    memberId && memberId !== 'self'
-      ? MEMBER_DEFAULT_HISTORY[memberId] ?? []
-      : isSupabaseConfigured
-        ? []
-        : SAMPLE_MEDICAL_HISTORY;
-
-  const baseList = Array.isArray(stored) ? stored : defaultList;
+  const baseList = Array.isArray(stored) ? stored : [];
 
   return [...baseList].sort((a, b) =>
     b.diagnosedDate.localeCompare(a.diagnosedDate)
@@ -679,9 +739,14 @@ export async function addMedicalHistoryEntry(
       input.doctorNotes.trim() || 'Added by patient to personal timeline.',
   };
 
+  if (!patientId?.trim()) {
+    return localEntry;
+  }
+
+  const memberScope = resolveMemberScope(memberId);
   let savedEntry = localEntry;
 
-  if (isSupabaseConfigured && patientId && (!memberId || memberId === 'self')) {
+  if (isSupabaseConfigured && memberScope === 'self') {
     try {
       const { data, error } = await supabase
         .from('medical_history')
@@ -699,15 +764,26 @@ export async function addMedicalHistoryEntry(
         savedEntry = normalizeHistoryRow(data as Record<string, unknown>);
       }
     } catch {
-      // Continue saving into shared AsyncStorage.
+      // Continue saving into user-scoped AsyncStorage.
     }
   }
 
-  const current = await fetchMedicalHistory(null, memberId);
+  const stored = await readScopedJsonStore<MedicalHistoryEntry[] | null>(
+    patientId,
+    MEDICAL_HISTORY_SCOPE,
+    null,
+    memberScope
+  );
+  const current = Array.isArray(stored) ? stored : [];
   const next = [savedEntry, ...current].sort((a, b) =>
     b.diagnosedDate.localeCompare(a.diagnosedDate)
   );
-  await writeJsonStore(scopedKey(MEDICAL_HISTORY_STORAGE_KEY, memberId), next);
+  await writeScopedJsonStore(
+    patientId,
+    MEDICAL_HISTORY_SCOPE,
+    next,
+    memberScope
+  );
   return savedEntry;
 }
 
@@ -715,19 +791,17 @@ export async function fetchHealthDocuments(
   patientId?: string | null,
   memberId?: string | null
 ): Promise<HealthDocument[]> {
-  const stored = await readJsonStore<HealthDocument[] | null>(
-    scopedKey(HEALTH_DOCUMENTS_STORAGE_KEY, memberId),
-    null
+  if (!patientId?.trim()) return [];
+  const memberScope = resolveMemberScope(memberId);
+  const stored = await readScopedJsonStore<HealthDocument[] | null>(
+    patientId,
+    HEALTH_DOCUMENTS_SCOPE,
+    null,
+    memberScope
   );
-  const localDocs = Array.isArray(stored)
-    ? stored
-    : memberId && memberId !== 'self'
-      ? MEMBER_DEFAULT_DOCS[memberId] ?? []
-      : isSupabaseConfigured
-        ? []
-        : SAMPLE_HEALTH_DOCUMENTS;
+  const localDocs = Array.isArray(stored) ? stored : [];
 
-  if (isSupabaseConfigured && patientId && (!memberId || memberId === 'self')) {
+  if (isSupabaseConfigured && memberScope === 'self') {
     try {
       const [docsRes, rxRes] = await Promise.all([
         supabase
@@ -738,7 +812,7 @@ export async function fetchHealthDocuments(
         supabase
           .from('prescriptions')
           .select('*')
-          .eq('patient_user_id', patientId)
+          .or(`patient_user_id.eq.${patientId},patient_id.eq.${patientId}`)
           .order('issued_at', { ascending: false }),
       ]);
 
@@ -757,12 +831,12 @@ export async function fetchHealthDocuments(
           .map((m, idx) => `${idx + 1}) ${m.name} — ${m.dosage}`)
           .join('\n');
         const issuedDate = String(
-          row.issued_at || new Date().toISOString()
+          row.issued_at || row.created_at || new Date().toISOString()
         ).split('T')[0];
         const verificationId = String(
           row.rx_code || row.verification_id || row.id
         );
-        const doctorName = String(row.doctor_name || 'Verified Doctor');
+        const doctorName = String(row.doctor_name || 'Doctor');
         const diagnosis = String(row.diagnosis || 'Consultation');
         const advice = String(
           row.special_instructions ||
@@ -770,14 +844,28 @@ export async function fetchHealthDocuments(
         );
         const pdfUrl = row.pdf_url ? String(row.pdf_url) : null;
         const jpgUrl = row.jpg_url ? String(row.jpg_url) : null;
+        const prescriptionStatus = normalizePrescriptionStatus(row.status);
+        const verifiedByDoctorId = row.verified_by_doctor_id
+          ? String(row.verified_by_doctor_id)
+          : null;
+        const verifiedAt = row.verified_at ? String(row.verified_at) : null;
+        const verificationToken = row.verification_token
+          ? String(row.verification_token)
+          : null;
+        const backendVerified =
+          prescriptionStatus === 'verified' && Boolean(verifiedByDoctorId);
 
         return {
           id: String(row.id),
           title: `${doctorName} Rx — ${diagnosis}`,
           category: 'Prescriptions',
-          issuerName: String(row.clinic_name || 'MEDCHOICE Verified Clinic'),
+          issuerName: String(row.clinic_name || 'MEDCHOICE Clinic'),
           documentDate: issuedDate,
-          sourceType: 'verified_doctor',
+          sourceType: backendVerified ? 'verified_doctor' : 'user_upload',
+          prescriptionStatus,
+          verifiedByDoctorId,
+          verifiedAt,
+          verificationToken,
           fileUrl: pdfUrl || jpgUrl,
           pdfUrl,
           jpgUrl,
@@ -790,7 +878,7 @@ export async function fetchHealthDocuments(
           diagnosisText: diagnosis,
           prescribedItems: items,
           adviceText: advice,
-          summaryText: `Verification ID: ${verificationId}\nDiagnosis: ${diagnosis}\n\nPrescribed Medicines:\n${rxLines}\n\nAdvice: ${advice}`,
+          summaryText: `Verification ID: ${verificationId}\nStatus: ${prescriptionStatus}\nDiagnosis: ${diagnosis}\n\nPrescribed Medicines:\n${rxLines}\n\nAdvice: ${advice}`,
         };
       });
 
@@ -806,9 +894,11 @@ export async function fetchHealthDocuments(
       const sorted = unique.sort((a, b) =>
         b.documentDate.localeCompare(a.documentDate)
       );
-      await writeJsonStore(
-        scopedKey(HEALTH_DOCUMENTS_STORAGE_KEY, memberId),
-        sorted
+      await writeScopedJsonStore(
+        patientId,
+        HEALTH_DOCUMENTS_SCOPE,
+        sorted,
+        memberScope
       );
       return sorted;
     } catch {
@@ -819,6 +909,145 @@ export async function fetchHealthDocuments(
   return [...localDocs].sort((a, b) =>
     b.documentDate.localeCompare(a.documentDate)
   );
+}
+
+export type AuditLogAction =
+  | 'file_upload'
+  | 'signed_url_view'
+  | 'record_view'
+  | 'prescription_qr_verify'
+  | 'doctor_pin_share'
+  | 'doctor_pin_redeem'
+  | 'doctor_pin_revoke'
+  | 'doctor_access_toggled'
+  | 'profile_update'
+  | 'record_delete';
+
+export async function recordSupabaseAuditLog(input: {
+  userId?: string | null;
+  recordId?: string | null;
+  action: AuditLogAction;
+  actorId?: string | null;
+  metadata?: Record<string, unknown>;
+}): Promise<void> {
+  if (!isSupabaseConfigured || (!input.userId && !input.actorId)) return;
+  try {
+    await supabase.from('audit_logs').insert({
+      user_id: input.userId ?? input.actorId ?? null,
+      record_id: input.recordId ?? null,
+      action: input.action,
+      actor_id: input.actorId ?? input.userId ?? null,
+      actor_user_id: input.actorId ?? input.userId ?? null,
+      target_patient_id: input.userId ?? null,
+      metadata: input.metadata ?? {},
+      created_at: new Date().toISOString(),
+    });
+  } catch {
+    // Audit logging is best-effort when offline
+  }
+}
+
+function parseStorageReference(
+  pathOrUrl: string,
+  defaultBucket: string
+): { bucket: string; storagePath: string } | null {
+  const trimmed = pathOrUrl.trim();
+  if (!trimmed) return null;
+
+  if (
+    trimmed.startsWith('file://') ||
+    trimmed.startsWith('content://') ||
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:')
+  ) {
+    return null;
+  }
+
+  // Handle any legacy Supabase Storage public or signed URLs cleanly
+  const match = trimmed.match(
+    /\/storage\/v1\/object\/(?:public|sign)\/([^/]+)\/([^?]+)/
+  );
+  if (match) {
+    return {
+      bucket: decodeURIComponent(match[1]),
+      storagePath: decodeURIComponent(match[2]),
+    };
+  }
+
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return null;
+  }
+
+  return {
+    bucket: defaultBucket,
+    storagePath: trimmed.replace(/^\/+/, ''),
+  };
+}
+
+export async function resolveSignedStorageUrl(
+  pathOrUrl: string | null | undefined,
+  options?: {
+    bucket?: string;
+    recordId?: string | null;
+    patientId?: string | null;
+    actorId?: string | null;
+    logView?: boolean;
+    ttlSeconds?: number;
+  }
+): Promise<string | null> {
+  if (!pathOrUrl) return null;
+  const trimmed = pathOrUrl.trim();
+  if (!trimmed) return null;
+
+  const ref = parseStorageReference(
+    trimmed,
+    options?.bucket ?? HEALTH_RECORDS_BUCKET
+  );
+
+  if (!ref) {
+    if (options?.logView && (options.patientId || options.actorId)) {
+      void recordSupabaseAuditLog({
+        userId: options.patientId,
+        recordId: options.recordId ?? null,
+        action: 'signed_url_view',
+        actorId: options.actorId ?? options.patientId,
+      });
+    }
+    return trimmed;
+  }
+
+  if (!isSupabaseConfigured) {
+    return trimmed;
+  }
+
+  const ttl = options?.ttlSeconds ?? DEFAULT_SIGNED_URL_TTL_SECONDS;
+  try {
+    const { data, error } = await supabase.storage
+      .from(ref.bucket)
+      .createSignedUrl(ref.storagePath, ttl);
+
+    if (error || !data?.signedUrl) {
+      return null;
+    }
+
+    if (options?.logView) {
+      void recordSupabaseAuditLog({
+        userId: options.patientId,
+        recordId: options.recordId ?? ref.storagePath,
+        action: 'signed_url_view',
+        actorId: options.actorId ?? options.patientId,
+        metadata: {
+          bucket: ref.bucket,
+          storagePath: ref.storagePath,
+          ttlSeconds: ttl,
+        },
+      });
+    }
+
+    return data.signedUrl;
+  } catch {
+    return null;
+  }
 }
 
 export async function uploadHealthDocument(input: {
@@ -832,7 +1061,7 @@ export async function uploadHealthDocument(input: {
   memberId?: string | null;
 }): Promise<{ document: HealthDocument; syncedToSupabase: boolean }> {
   const todayIso = new Date().toISOString().split('T')[0];
-  let uploadedUrl: string | null = input.uri;
+  let storedPathOrUri: string | null = input.uri;
   let syncedToSupabase = false;
 
   let createdDoc: HealthDocument = {
@@ -842,34 +1071,35 @@ export async function uploadHealthDocument(input: {
     issuerName: input.issuerName.trim() || 'Uploaded by You',
     documentDate: todayIso,
     sourceType: 'user_upload',
-    fileUrl: uploadedUrl,
+    prescriptionStatus:
+      input.category === 'Prescriptions' ? 'pending_verification' : undefined,
+    verifiedByDoctorId: null,
+    fileUrl: storedPathOrUri,
     mimeType: input.mimeType,
     summaryText: `File "${input.fileName}" added to your MEDCHOICE Health Locker.`,
   };
 
-  if (
-    isSupabaseConfigured &&
-    input.patientId &&
-    (!input.memberId || input.memberId === 'self')
-  ) {
+  if (isSupabaseConfigured && input.patientId) {
     try {
       const response = await fetch(input.uri);
       const arrayBuffer = await response.arrayBuffer();
+      const safeMemberId = (input.memberId || 'self').replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_'
+      );
       const safeFileName = input.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storagePath = `${input.patientId}/${Date.now()}_${safeFileName}`;
+      const storagePath = `${input.patientId}/${safeMemberId}/${Date.now()}_${safeFileName}`;
 
       const { error: uploadError } = await supabase.storage
-        .from('health-records')
+        .from(HEALTH_RECORDS_BUCKET)
         .upload(storagePath, arrayBuffer, {
           contentType: input.mimeType || 'application/octet-stream',
           upsert: false,
         });
 
       if (!uploadError) {
-        const { data: urlData } = supabase.storage
-          .from('health-records')
-          .getPublicUrl(storagePath);
-        uploadedUrl = urlData.publicUrl || input.uri;
+        // Persist relative storage path (never a permanent public URL)
+        storedPathOrUri = storagePath;
 
         const { data: docRow, error: insertError } = await supabase
           .from('health_documents')
@@ -880,7 +1110,7 @@ export async function uploadHealthDocument(input: {
             issuer_name: input.issuerName.trim() || 'Uploaded by You',
             document_date: todayIso,
             source_type: 'user_upload',
-            file_url: uploadedUrl,
+            file_url: storagePath,
             mime_type: input.mimeType,
           })
           .select('*')
@@ -889,18 +1119,43 @@ export async function uploadHealthDocument(input: {
         if (!insertError && docRow) {
           syncedToSupabase = true;
           createdDoc = normalizeDocumentRow(docRow as Record<string, unknown>);
+        } else {
+          createdDoc = { ...createdDoc, fileUrl: storagePath };
         }
+
+        void recordSupabaseAuditLog({
+          userId: input.patientId,
+          recordId: createdDoc.id,
+          action: 'file_upload',
+          actorId: input.patientId,
+          metadata: {
+            bucket: HEALTH_RECORDS_BUCKET,
+            storagePath,
+            category: input.category,
+          },
+        });
       }
     } catch {
       // Keep local document if Storage bucket or RLS is not yet configured.
     }
   }
 
-  const current = await fetchHealthDocuments(null, input.memberId);
-  await writeJsonStore(
-    scopedKey(HEALTH_DOCUMENTS_STORAGE_KEY, input.memberId),
-    [createdDoc, ...current]
-  );
+  if (input.patientId?.trim()) {
+    const memberScope = resolveMemberScope(input.memberId);
+    const storedDocs = await readScopedJsonStore<HealthDocument[] | null>(
+      input.patientId,
+      HEALTH_DOCUMENTS_SCOPE,
+      null,
+      memberScope
+    );
+    const current = Array.isArray(storedDocs) ? storedDocs : [];
+    await writeScopedJsonStore(
+      input.patientId,
+      HEALTH_DOCUMENTS_SCOPE,
+      [createdDoc, ...current],
+      memberScope
+    );
+  }
   return { document: createdDoc, syncedToSupabase };
 }
 
@@ -909,7 +1164,10 @@ export async function deleteHealthDocument(
   patientId?: string | null,
   memberId?: string | null
 ): Promise<HealthDocument[]> {
-  if (isSupabaseConfigured && patientId && (!memberId || memberId === 'self')) {
+  if (!patientId?.trim()) return [];
+  const memberScope = resolveMemberScope(memberId);
+
+  if (isSupabaseConfigured && memberScope === 'self') {
     try {
       await supabase
         .from('health_documents')
@@ -917,15 +1175,23 @@ export async function deleteHealthDocument(
         .eq('id', documentId)
         .eq('patient_id', patientId);
     } catch {
-      // Continue deleting from local AsyncStorage store.
+      // Continue deleting from user-scoped AsyncStorage store.
     }
   }
 
-  const current = await fetchHealthDocuments(null, memberId);
+  const storedDocs = await readScopedJsonStore<HealthDocument[] | null>(
+    patientId,
+    HEALTH_DOCUMENTS_SCOPE,
+    null,
+    memberScope
+  );
+  const current = Array.isArray(storedDocs) ? storedDocs : [];
   const next = current.filter((doc) => doc.id !== documentId);
-  await writeJsonStore(
-    scopedKey(HEALTH_DOCUMENTS_STORAGE_KEY, memberId),
-    next
+  await writeScopedJsonStore(
+    patientId,
+    HEALTH_DOCUMENTS_SCOPE,
+    next,
+    memberScope
   );
   return next;
 }
@@ -938,6 +1204,116 @@ export async function deleteHealthDocument(
 export function generatePrescriptionVerificationId(): string {
   const code = Math.floor(1000 + Math.random() * 9000);
   return `MC-RX-2026-${code}`;
+}
+
+export async function verifyPrescriptionByQrCode(
+  rawQrPayload: string
+): Promise<BackendPrescriptionQrCheck> {
+  const cleanPayload = rawQrPayload.trim();
+  const extractedCode = cleanPayload.includes('|')
+    ? cleanPayload.split('|')[0].trim()
+    : cleanPayload;
+
+  if (!extractedCode) {
+    return {
+      found: false,
+      verified: false,
+      offlineOrError: false,
+      status: 'not_found',
+      rxCode: '',
+      message: 'Please enter or scan a valid Prescription ID / QR token.',
+    };
+  }
+
+  if (!isSupabaseConfigured) {
+    return {
+      found: false,
+      verified: false,
+      offlineOrError: true,
+      status: 'unverified_offline',
+      rxCode: extractedCode,
+      message:
+        'Backend verification unavailable. Offline prescriptions cannot be marked verified.',
+    };
+  }
+
+  try {
+    const { data, error } = await supabase.rpc('verify_prescription_qr', {
+      p_code: extractedCode,
+    });
+
+    if (error || !data) {
+      return {
+        found: false,
+        verified: false,
+        offlineOrError: true,
+        status: 'unverified_offline',
+        rxCode: extractedCode,
+        message:
+          error?.message ||
+          'Unable to reach backend prescription registry. Verification could not be confirmed.',
+      };
+    }
+
+    const row = data as Record<string, unknown>;
+    const found = Boolean(row.found);
+    if (!found) {
+      return {
+        found: false,
+        verified: false,
+        offlineOrError: false,
+        status: 'not_found',
+        rxCode: extractedCode,
+        message: `No prescription matching "${extractedCode}" was found in the MEDCHOICE registry.`,
+      };
+    }
+
+    const status = normalizePrescriptionStatus(row.status);
+    const verifiedByDoctorId = row.verified_by_doctor_id
+      ? String(row.verified_by_doctor_id)
+      : null;
+    const isAuthoritativeVerified =
+      Boolean(row.is_verified) &&
+      status === 'verified' &&
+      Boolean(verifiedByDoctorId);
+
+    return {
+      found: true,
+      verified: isAuthoritativeVerified,
+      offlineOrError: false,
+      status,
+      rxCode: String(row.rx_code || extractedCode),
+      verificationId: row.verification_id ? String(row.verification_id) : null,
+      verificationToken: row.verification_token
+        ? String(row.verification_token)
+        : null,
+      doctorName: row.doctor_name ? String(row.doctor_name) : null,
+      doctorRegNo: row.doctor_reg_no ? String(row.doctor_reg_no) : null,
+      clinicName: row.clinic_name ? String(row.clinic_name) : null,
+      verifiedByDoctorId,
+      verifiedAt: row.verified_at ? String(row.verified_at) : null,
+      issuedAt: row.issued_at ? String(row.issued_at) : null,
+      message: isAuthoritativeVerified
+        ? `Authentic prescription verified by ${String(
+            row.doctor_name || 'Registered Doctor'
+          )} (${String(row.doctor_reg_no || 'NMC Verified')}).`
+        : status === 'rejected'
+          ? 'This prescription was rejected and is not valid.'
+          : status === 'pending_verification'
+            ? 'This prescription is pending backend doctor verification.'
+            : 'This prescription was locally generated and has not been verified by an authorized doctor.',
+    };
+  } catch {
+    return {
+      found: false,
+      verified: false,
+      offlineOrError: true,
+      status: 'unverified_offline',
+      rxCode: extractedCode,
+      message:
+        'Network error while checking backend prescription registry. Offline data is not treated as verified.',
+    };
+  }
 }
 
 export async function saveDoctorPrescriptionToLocker(input: {
@@ -956,61 +1332,119 @@ export async function saveDoctorPrescriptionToLocker(input: {
   pdfUrl?: string | null;
   jpgUrl?: string | null;
   skipRemoteInsert?: boolean;
+  backendConfirmation?: {
+    status?: PrescriptionVerificationStatus;
+    verifiedByDoctorId?: string | null;
+    verifiedAt?: string | null;
+    verificationToken?: string | null;
+  };
   memberId?: string | null;
 }): Promise<{
   historyEntry: MedicalHistoryEntry;
   rxDocument: HealthDocument;
   syncedToSupabase: boolean;
+  prescriptionStatus: PrescriptionVerificationStatus;
 }> {
   const todayIso = new Date().toISOString().split('T')[0];
   const verificationId = input.rxCode || generatePrescriptionVerificationId();
-  const regNum = input.doctorRegNumber || 'NMC-Verified';
+  const regNum = input.doctorRegNumber || 'Unverified';
   let syncedToSupabase = Boolean(input.skipRemoteInsert);
+  let prescriptionStatus: PrescriptionVerificationStatus =
+    input.skipRemoteInsert &&
+    input.backendConfirmation?.status === 'verified' &&
+    input.backendConfirmation?.verifiedByDoctorId
+      ? 'verified'
+      : 'generated';
+  let verifiedByDoctorId: string | null =
+    prescriptionStatus === 'verified'
+      ? input.backendConfirmation?.verifiedByDoctorId ?? null
+      : null;
+  let verifiedAt: string | null =
+    prescriptionStatus === 'verified'
+      ? input.backendConfirmation?.verifiedAt ?? null
+      : null;
+  let verificationToken: string | null =
+    input.backendConfirmation?.verificationToken ?? null;
 
   if (isSupabaseConfigured && input.doctorUserId && !input.skipRemoteInsert) {
     try {
-      const { error } = await supabase.from('prescriptions').insert({
-        verification_id: verificationId,
-        rx_code: verificationId,
-        appointment_id:
-          input.appointmentId && /^[0-9a-f-]{36}$/i.test(input.appointmentId)
-            ? input.appointmentId
-            : null,
-        patient_user_id: input.patientUserId ?? null,
-        patient_name: input.patientName ?? 'Patient',
-        doctor_user_id: input.doctorUserId,
-        doctor_application_id:
-          input.doctorApplicationId &&
-          /^[0-9a-f-]{36}$/i.test(input.doctorApplicationId)
-            ? input.doctorApplicationId
-            : null,
-        doctor_name: input.doctorName,
-        doctor_reg_no: regNum,
-        doctor_registration_number: regNum,
-        clinic_name: input.clinicName,
-        diagnosis: input.diagnosis.trim(),
-        medicines: input.prescribedMedicines.map((m) => ({
-          name: m.name,
-          dosage: m.dosage,
-        })),
-        items: input.prescribedMedicines.map((m) => ({
-          name: m.name,
-          dosage: m.dosage,
-        })),
-        pdf_url: input.pdfUrl ?? null,
-        jpg_url: input.jpgUrl ?? null,
-        special_instructions:
-          input.adviceNotes.trim() ||
-          'Take medicines on time and stay hydrated.',
-      });
+      const { data: insertedRow, error } = await supabase
+        .from('prescriptions')
+        .insert({
+          verification_id: verificationId,
+          rx_code: verificationId,
+          appointment_id:
+            input.appointmentId && /^[0-9a-f-]{36}$/i.test(input.appointmentId)
+              ? input.appointmentId
+              : null,
+          patient_id: input.patientUserId ?? null,
+          patient_user_id: input.patientUserId ?? null,
+          patient_name: input.patientName ?? 'Patient',
+          doctor_id: input.doctorUserId,
+          doctor_user_id: input.doctorUserId,
+          doctor_application_id:
+            input.doctorApplicationId &&
+            /^[0-9a-f-]{36}$/i.test(input.doctorApplicationId)
+              ? input.doctorApplicationId
+              : null,
+          doctor_name: input.doctorName,
+          doctor_reg_no: regNum,
+          doctor_registration_number: regNum,
+          clinic_name: input.clinicName,
+          diagnosis: input.diagnosis.trim(),
+          medicines: input.prescribedMedicines.map((m) => ({
+            name: m.name,
+            dosage: m.dosage,
+          })),
+          items: input.prescribedMedicines.map((m) => ({
+            name: m.name,
+            dosage: m.dosage,
+          })),
+          pdf_url: input.pdfUrl ?? null,
+          jpg_url: input.jpgUrl ?? null,
+          status: 'verified',
+          special_instructions:
+            input.adviceNotes.trim() ||
+            'Take medicines on time and stay hydrated.',
+        })
+        .select(
+          'status, verified_by_doctor_id, verified_at, verification_token'
+        )
+        .maybeSingle();
 
-      if (!error) {
+      if (!error && insertedRow) {
         syncedToSupabase = true;
+        prescriptionStatus = normalizePrescriptionStatus(insertedRow.status);
+        verifiedByDoctorId = insertedRow.verified_by_doctor_id
+          ? String(insertedRow.verified_by_doctor_id)
+          : null;
+        verifiedAt = insertedRow.verified_at
+          ? String(insertedRow.verified_at)
+          : null;
+        verificationToken = insertedRow.verification_token
+          ? String(insertedRow.verification_token)
+          : null;
+        if (prescriptionStatus !== 'verified' || !verifiedByDoctorId) {
+          verifiedByDoctorId = null;
+          verifiedAt = null;
+          if (prescriptionStatus === 'verified') {
+            prescriptionStatus = 'pending_verification';
+          }
+        }
+      } else {
+        prescriptionStatus = 'pending_verification';
+        verifiedByDoctorId = null;
+        verifiedAt = null;
       }
     } catch {
-      // Offline / network error fallback: cached in AsyncStorage below
+      prescriptionStatus = 'pending_verification';
+      verifiedByDoctorId = null;
+      verifiedAt = null;
     }
   }
+
+  const isVerifiedRx =
+    prescriptionStatus === 'verified' && Boolean(verifiedByDoctorId);
 
   const historyEntry: MedicalHistoryEntry = {
     id: `hist-${Date.now()}`,
@@ -1035,7 +1469,11 @@ export async function saveDoctorPrescriptionToLocker(input: {
     category: 'Prescriptions',
     issuerName: input.clinicName,
     documentDate: todayIso,
-    sourceType: 'verified_doctor',
+    sourceType: isVerifiedRx ? 'verified_doctor' : 'user_upload',
+    prescriptionStatus,
+    verifiedByDoctorId,
+    verifiedAt,
+    verificationToken,
     fileUrl: input.pdfUrl || input.jpgUrl || null,
     pdfUrl: input.pdfUrl ?? null,
     jpgUrl: input.jpgUrl ?? null,
@@ -1050,43 +1488,68 @@ export async function saveDoctorPrescriptionToLocker(input: {
     })),
     adviceText:
       input.adviceNotes.trim() || 'Take medicines on time and stay hydrated.',
-    summaryText: `Verification ID: ${verificationId}\nDiagnosis: ${input.diagnosis.trim()}\n\nPrescribed Medicines:\n${rxLines}\n\nAdvice: ${
+    summaryText: `Verification ID: ${verificationId}\nStatus: ${prescriptionStatus}\nDiagnosis: ${input.diagnosis.trim()}\n\nPrescribed Medicines:\n${rxLines}\n\nAdvice: ${
       input.adviceNotes.trim() || 'Take medicines on time and stay hydrated.'
     }`,
   };
 
-  const [currentHistory, currentDocs] = await Promise.all([
-    fetchMedicalHistory(null, input.memberId),
-    fetchHealthDocuments(null, input.memberId),
-  ]);
+  const ownerScope = input.patientUserId?.trim() || input.doctorUserId?.trim() || null;
+  if (ownerScope) {
+    const memberScope = resolveMemberScope(input.memberId);
+    const [currentHistoryRaw, currentDocsRaw] = await Promise.all([
+      readScopedJsonStore<MedicalHistoryEntry[] | null>(
+        ownerScope,
+        MEDICAL_HISTORY_SCOPE,
+        null,
+        memberScope
+      ),
+      readScopedJsonStore<HealthDocument[] | null>(
+        ownerScope,
+        HEALTH_DOCUMENTS_SCOPE,
+        null,
+        memberScope
+      ),
+    ]);
+    const currentHistory = Array.isArray(currentHistoryRaw)
+      ? currentHistoryRaw
+      : [];
+    const currentDocs = Array.isArray(currentDocsRaw) ? currentDocsRaw : [];
 
-  await Promise.all([
-    writeJsonStore(scopedKey(MEDICAL_HISTORY_STORAGE_KEY, input.memberId), [
-      historyEntry,
-      ...currentHistory,
-    ]),
-    writeJsonStore(scopedKey(HEALTH_DOCUMENTS_STORAGE_KEY, input.memberId), [
-      rxDocument,
-      ...currentDocs,
-    ]),
-  ]);
+    await Promise.all([
+      writeScopedJsonStore(
+        ownerScope,
+        MEDICAL_HISTORY_SCOPE,
+        [historyEntry, ...currentHistory],
+        memberScope
+      ),
+      writeScopedJsonStore(
+        ownerScope,
+        HEALTH_DOCUMENTS_SCOPE,
+        [rxDocument, ...currentDocs],
+        memberScope
+      ),
+    ]);
+  }
 
-  return { historyEntry, rxDocument, syncedToSupabase };
+  return {
+    historyEntry,
+    rxDocument,
+    syncedToSupabase,
+    prescriptionStatus,
+  };
 }
 
 export async function loadBookedDoctorAccess(
   patientUserId?: string | null
 ): Promise<BookedDoctorAccess[]> {
-  const scopedAccessKey = patientUserId
-    ? `${DOCTOR_ACCESS_STORAGE_KEY}_${patientUserId}`
-    : DOCTOR_ACCESS_STORAGE_KEY;
-
-  const stored = await readJsonStore<BookedDoctorAccess[] | null>(
-    scopedAccessKey,
+  if (!patientUserId?.trim()) return [];
+  const stored = await readScopedJsonStore<BookedDoctorAccess[] | null>(
+    patientUserId,
+    DOCTOR_ACCESS_SCOPE,
     null
   );
 
-  if (isSupabaseConfigured && patientUserId) {
+  if (isSupabaseConfigured) {
     try {
       const { data, error } = await supabase
         .from('appointments')
@@ -1129,11 +1592,11 @@ export async function loadBookedDoctorAccess(
         }
 
         const list = Array.from(byDoctor.values());
-        await writeJsonStore(scopedAccessKey, list);
+        await writeScopedJsonStore(patientUserId, DOCTOR_ACCESS_SCOPE, list);
         return list;
       }
     } catch {
-      // Fallback to cached AsyncStorage permissions if offline
+      // Fallback to user-scoped AsyncStorage permissions if offline
     }
   }
 
@@ -1144,10 +1607,8 @@ export async function saveBookedDoctorAccess(
   list: BookedDoctorAccess[],
   patientUserId?: string | null
 ): Promise<void> {
-  const scopedAccessKey = patientUserId
-    ? `${DOCTOR_ACCESS_STORAGE_KEY}_${patientUserId}`
-    : DOCTOR_ACCESS_STORAGE_KEY;
-  await writeJsonStore(scopedAccessKey, list);
+  if (!patientUserId?.trim()) return;
+  await writeScopedJsonStore(patientUserId, DOCTOR_ACCESS_SCOPE, list);
 }
 
 export async function updateBookedDoctorAccessPreference(
@@ -1162,32 +1623,50 @@ export async function updateBookedDoctorAccessPreference(
       .update({ history_access_granted: hasAccess })
       .eq('patient_user_id', patientUserId)
       .or(`doctor_application_id.eq.${doctorOrAppId},id.eq.${doctorOrAppId}`);
+
+    void recordSupabaseAuditLog({
+      userId: patientUserId,
+      recordId: doctorOrAppId,
+      action: 'doctor_access_toggled',
+      actorId: patientUserId,
+      metadata: { hasAccess },
+    });
   } catch {
-    // Saved locally in AsyncStorage
+    // Saved locally in user-scoped AsyncStorage
   }
 }
 
 export async function loadPatientProfile(
   fallbackName?: string | null,
-  memberId?: string | null
+  memberId?: string | null,
+  patientId?: string | null
 ): Promise<PatientProfileData> {
-  const stored = await readJsonStore<PatientProfileData | null>(
-    scopedKey(PROFILE_STORAGE_KEY, memberId),
-    null
+  if (!patientId?.trim()) {
+    return {
+      ...DEFAULT_PATIENT_PROFILE,
+      name: fallbackName?.trim() || '',
+    };
+  }
+  const memberScope = resolveMemberScope(memberId);
+  const stored = await readScopedJsonStore<PatientProfileData | null>(
+    patientId,
+    PROFILE_SCOPE,
+    null,
+    memberScope
   );
   if (stored && Array.isArray(stored.allergies)) return stored;
-  if (memberId && MEMBER_DEFAULT_PROFILES[memberId]) {
-    return MEMBER_DEFAULT_PROFILES[memberId];
-  }
   return {
     ...DEFAULT_PATIENT_PROFILE,
-    name: fallbackName?.trim() || DEFAULT_PATIENT_PROFILE.name,
+    name: fallbackName?.trim() || '',
   };
 }
 
 export async function savePatientProfile(
   profile: PatientProfileData,
-  memberId?: string | null
+  memberId?: string | null,
+  patientId?: string | null
 ): Promise<void> {
-  await writeJsonStore(scopedKey(PROFILE_STORAGE_KEY, memberId), profile);
+  if (!patientId?.trim()) return;
+  const memberScope = resolveMemberScope(memberId);
+  await writeScopedJsonStore(patientId, PROFILE_SCOPE, profile, memberScope);
 }

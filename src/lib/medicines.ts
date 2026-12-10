@@ -382,22 +382,101 @@ export const FALLBACK_MEDICINES: Medicine[] = [
   },
 ];
 
+export type InteractionSeverity =
+  | 'Severe (Avoid Combination)'
+  | 'Moderate (Use With Caution / Doctor Review)'
+  | 'Mild (Monitor)'
+  | 'None';
+
 export interface MedicineCompatibilityResult {
   score: number;
   status: 'safe' | 'caution' | 'warning';
+  severity: InteractionSeverity;
   headline: string;
   explanation: string;
   tips: string[];
   allergyConflicts: string[];
+  matchedRule?: string;
 }
 
 const ALLERGY_SYNONYMS: Record<string, string[]> = {
   penicillin: ['amoxicillin', 'clavulanic', 'augmentin', 'ampicillin'],
   sulfa: ['sulfamethoxazole', 'trimethoprim', 'sulfasalazine'],
-  paracetamol: ['paracetamol', 'acetaminophen', 'dolo'],
-  aspirin: ['aspirin', 'salicylate', 'nsaid'],
-  macrolide: ['azithromycin', 'azithral', 'erythromycin'],
+  paracetamol: ['paracetamol', 'acetaminophen', 'dolo', 'crocin', 'calpol'],
+  aspirin: ['aspirin', 'salicylate', 'nsaid', 'ecosprin', 'ibuprofen', 'diclofenac'],
+  macrolide: ['azithromycin', 'azithral', 'erythromycin', 'clarithromycin'],
+  nsaid: ['ibuprofen', 'diclofenac', 'naproxen', 'aceclofenac', 'combiflam', 'aspirin'],
 };
+
+const SALT_GROUPS = {
+  nsaid: [
+    'ibuprofen',
+    'diclofenac',
+    'naproxen',
+    'aceclofenac',
+    'ketorolac',
+    'piroxicam',
+    'combiflam',
+    'brufen',
+    'aspirin',
+    'ecosprin',
+  ],
+  anticoagulant: [
+    'warfarin',
+    'rivaroxaban',
+    'apixaban',
+    'dabigatran',
+    'clopidogrel',
+    'heparin',
+    'enoxaparin',
+  ],
+  nitrate: [
+    'nitroglycerin',
+    'isosorbide',
+    'glyceryl trinitrate',
+    'sorbitrate',
+  ],
+  pde5: ['sildenafil', 'tadalafil', 'vardenafil', 'avanafil'],
+  paracetamol: ['paracetamol', 'acetaminophen', 'dolo', 'crocin', 'calpol', 'combiflam'],
+  alcoholHepatotoxic: [
+    'paracetamol',
+    'acetaminophen',
+    'amoxicillin',
+    'clavulanic',
+    'atorvastatin',
+    'rosuvastatin',
+    'isoniazid',
+    'methotrexate',
+  ],
+  macrolide: ['azithromycin', 'azithral', 'erythromycin', 'clarithromycin'],
+  domperidone: ['domperidone', 'pan-d', 'pantocid dsr', 'vomistop'],
+  calcium: ['calcium', 'shelcal', 'cipcal'],
+  antibioticAffectedByCalcium: [
+    'azithromycin',
+    'azithral',
+    'ciprofloxacin',
+    'levofloxacin',
+    'ofloxacin',
+    'doxycycline',
+    'tetracycline',
+    'amoxicillin',
+    'augmentin',
+  ],
+  sedatingAntihistamine: ['cetirizine', 'levocetirizine', 'chlorpheniramine', 'hydroxyzine', 'diphenhydramine'],
+};
+
+function matchesAnySalt(haystack: string, keywords: string[]): boolean {
+  const lower = haystack.toLowerCase();
+  return keywords.some((kw) => lower.includes(kw));
+}
+
+function normalizedPrimarySalt(med: Medicine): string {
+  return med.genericSalt
+    .toLowerCase()
+    .replace(/\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%)\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 export function findAllergyConflictsForMedicine(
   med: Medicine,
@@ -418,7 +497,7 @@ export function findAllergyConflictsForMedicine(
 
     const terms = [clean, ...synonyms];
     if (terms.some((term) => haystack.includes(term))) {
-      hits.push(`${med.brandName} conflicts with your "${allergy}" allergy`);
+      hits.push(`${med.brandName} (${med.genericSalt}) conflicts with "${allergy}"`);
     }
   }
   return hits;
@@ -427,8 +506,13 @@ export function findAllergyConflictsForMedicine(
 export function checkMedicineCompatibility(
   medA: Medicine,
   medB: Medicine,
-  patientAllergies: string[]
+  patientAllergies: string[],
+  lang: 'en' | 'hi' = 'en'
 ): MedicineCompatibilityResult {
+  const isHi = lang === 'hi';
+  const textA = `${medA.brandName} ${medA.genericSalt}`.toLowerCase();
+  const textB = `${medB.brandName} ${medB.genericSalt}`.toLowerCase();
+
   const allergyConflicts = [
     ...findAllergyConflictsForMedicine(medA, patientAllergies),
     ...findAllergyConflictsForMedicine(medB, patientAllergies),
@@ -436,72 +520,239 @@ export function checkMedicineCompatibility(
 
   if (allergyConflicts.length > 0) {
     return {
-      score: 18,
+      score: 12,
       status: 'warning',
-      headline: 'Known Allergy Conflict Warning',
-      explanation: `${allergyConflicts.join(
-        '. '
-      )}. Do not take these medicines without immediate verification from your doctor.`,
-      tips: [
-        'Show your saved allergy profile to your doctor for a safer alternative.',
-        'Do not assume any substitute medicine is interchangeable without medical verification.',
-      ],
+      severity: 'Severe (Avoid Combination)',
+      matchedRule: 'USER_ALLERGY_CONFLICT',
+      headline: isHi
+        ? 'गंभीर एलर्जी चेतावनी — इसे न लें'
+        : 'Severe (Avoid Combination) — Allergy Conflict',
+      explanation: isHi
+        ? `${allergyConflicts.join('. ')}. डॉक्टर से सुरक्षित विकल्प पूछे बिना इनमें से कोई दवा न लें।`
+        : `${allergyConflicts.join('. ')}. Do not take these medicines without immediate verification from your doctor.`,
+      tips: isHi
+        ? [
+            'डॉक्टर को अपनी एलर्जी प्रोफ़ाइल दिखाएं ताकि सुरक्षित विकल्प दिया जा सके।',
+            'किसी भी विकल्प को डॉक्टर की पुष्टि के बिना न बदलें।',
+          ]
+        : [
+            'Show your saved allergy profile to your doctor for a safer alternative.',
+            'Do not assume any substitute medicine is safe without medical verification.',
+          ],
       allergyConflicts,
     };
   }
 
-  const ids = new Set([medA.id, medB.id]);
-  if (medA.id === medB.id) {
+  const saltA = normalizedPrimarySalt(medA);
+  const saltB = normalizedPrimarySalt(medB);
+  const sharedParacetamol =
+    matchesAnySalt(textA, SALT_GROUPS.paracetamol) &&
+    matchesAnySalt(textB, SALT_GROUPS.paracetamol);
+
+  if (medA.id === medB.id || (saltA && saltB && saltA === saltB) || sharedParacetamol) {
     return {
-      score: 40,
+      score: 25,
       status: 'warning',
-      headline: 'Duplicate Salt Caution',
-      explanation: `You selected ${medA.brandName} twice. Taking duplicate doses of ${medA.genericSalt} increases side-effect and overdose risk.`,
-      tips: ['Pick two distinct medicines to check compatibility.'],
+      severity: 'Severe (Avoid Combination)',
+      matchedRule: 'DUPLICATE_ACTIVE_SALT',
+      headline: isHi
+        ? 'गंभीर सावधानी — दोहरी समान सॉल्ट (Duplicate Salt)'
+        : 'Severe (Avoid Combination) — Duplicate Active Salt',
+      explanation: isHi
+        ? `${medA.brandName} और ${medB.brandName} दोनों में समान सक्रिय तत्व (${medA.genericSalt}) मौजूद हैं। एक साथ लेने से ओवरडोज़ और लिवर/अंगों पर अतिरिक्त दबाव का खतरा बढ़ता है।`
+        : `${medA.brandName} and ${medB.brandName} share overlapping active salts (${medA.genericSalt}). Taking duplicate active ingredients raises the risk of overdose and organ toxicity.`,
+      tips: isHi
+        ? [
+            'समान सॉल्ट वाली दो दवाएँ एक साथ न लें।',
+            'यदि दोनों लिखी गई हैं तो तुरंत डॉक्टर या फार्मासिस्ट से पुष्टि करें।',
+          ]
+        : [
+            'Avoid taking two medicines containing the same active salt together.',
+            'Confirm with your doctor or pharmacist before doubling any dose.',
+          ],
       allergyConflicts: [],
     };
   }
 
-  if (
-    ids.has('shelcal-500') &&
-    (ids.has('azithral-500') || ids.has('augmentin-625'))
-  ) {
+  const isNitratePde5 =
+    (matchesAnySalt(textA, SALT_GROUPS.nitrate) &&
+      matchesAnySalt(textB, SALT_GROUPS.pde5)) ||
+    (matchesAnySalt(textB, SALT_GROUPS.nitrate) &&
+      matchesAnySalt(textA, SALT_GROUPS.pde5));
+
+  if (isNitratePde5) {
     return {
-      score: 68,
-      status: 'caution',
-      headline: 'Possible Interaction — Spacing Required',
-      explanation: `${medA.brandName} and ${medB.brandName} require timing separation because Calcium can lower antibiotic absorption if swallowed together.`,
-      tips: [
-        'Keep at least a 2-hour gap between Calcium (Shelcal 500) and your antibiotic.',
-        'Verify exact schedule with your prescribing doctor or pharmacist.',
-      ],
+      score: 10,
+      status: 'warning',
+      severity: 'Severe (Avoid Combination)',
+      matchedRule: 'NITRATE_PDE5_INTERACTION',
+      headline: isHi
+        ? 'गंभीर अंतःक्रिया — नाइट्रेट + PDE5 (लगातार न लें)'
+        : 'Severe (Avoid Combination) — Nitrates + PDE5 Inhibitor',
+      explanation: isHi
+        ? `${medA.brandName} और ${medB.brandName} एक साथ लेने से ब्लड प्रेशर खतरनाक स्तर तक गिर सकता है। इस संयोजन से पूरी तरह बचें।`
+        : `Combining ${medA.brandName} and ${medB.brandName} can cause a dangerous, life-threatening drop in blood pressure. Avoid taking these together.`,
+      tips: isHi
+        ? [
+            'इमरजेंसी की स्थिति में डॉक्टर को सभी वर्तमान दवाओं के नाम तुरंत बताएं।',
+            'इस संयोजन को डॉक्टर की प्रत्यक्ष सलाह के बिना कभी न लें।',
+          ]
+        : [
+            'Never combine nitrates and PDE5 inhibitors within 24–48 hours of each other.',
+            'Consult your cardiologist or prescribing physician for safe alternatives.',
+          ],
       allergyConflicts: [],
     };
   }
 
-  if (ids.has('pan-d') && ids.has('azithral-500')) {
+  const isNsaidAnticoagulant =
+    (matchesAnySalt(textA, SALT_GROUPS.nsaid) &&
+      matchesAnySalt(textB, SALT_GROUPS.anticoagulant)) ||
+    (matchesAnySalt(textB, SALT_GROUPS.nsaid) &&
+      matchesAnySalt(textA, SALT_GROUPS.anticoagulant));
+
+  if (isNsaidAnticoagulant) {
     return {
-      score: 62,
+      score: 18,
+      status: 'warning',
+      severity: 'Severe (Avoid Combination)',
+      matchedRule: 'NSAID_ANTICOAGULANT_BLEEDING',
+      headline: isHi
+        ? 'गंभीर अंतःक्रिया — रक्तस्राव का बढ़ा जोखिम'
+        : 'Severe (Avoid Combination) — NSAID + Blood Thinner',
+      explanation: isHi
+        ? `${medA.brandName} और ${medB.brandName} साथ लेने से पेट और शरीर में गंभीर रक्तस्राव (bleeding) का जोखिम काफी बढ़ जाता है।`
+        : `Taking an NSAID alongside an anticoagulant or antiplatelet (${medA.brandName} + ${medB.brandName}) significantly raises internal and gastrointestinal bleeding risk.`,
+      tips: isHi
+        ? [
+            'डॉक्टर की सलाह के बिना दर्द निवारक NSAID दवा और खून पतला करने वाली दवा साथ न लें।',
+            'गहरे रंग का मल, चक्कर या असामान्य रक्तस्राव होने पर तुरंत डॉक्टर से मिलें।',
+          ]
+        : [
+            'Avoid combining NSAID painkillers with blood thinners unless closely supervised by your doctor.',
+            'Watch for signs of bleeding such as dark stools, bruising, or dizziness.',
+          ],
+      allergyConflicts: [],
+    };
+  }
+
+  const isMacrolideDomperidone =
+    (matchesAnySalt(textA, SALT_GROUPS.macrolide) &&
+      matchesAnySalt(textB, SALT_GROUPS.domperidone)) ||
+    (matchesAnySalt(textB, SALT_GROUPS.macrolide) &&
+      matchesAnySalt(textA, SALT_GROUPS.domperidone));
+
+  if (isMacrolideDomperidone) {
+    return {
+      score: 52,
       status: 'caution',
-      headline: 'Possible Interaction — Doctor Verification Needed',
-      explanation: `Pan-D (Domperidone) and Azithral 500 (Azithromycin) together require medical verification due to potential heart-rhythm sensitivity in some patients.`,
-      tips: [
-        'Confirm with your doctor before taking both in the same treatment plan.',
-        'Report any dizziness or palpitations immediately.',
-      ],
+      severity: 'Moderate (Use With Caution / Doctor Review)',
+      matchedRule: 'MACROLIDE_DOMPERIDONE_QT',
+      headline: isHi
+        ? 'मध्यम सावधानी — डॉक्टर की समीक्षा ज़रूरी'
+        : 'Moderate (Use With Caution / Doctor Review)',
+      explanation: isHi
+        ? `${medA.brandName} और ${medB.brandName} एक साथ लेने पर कुछ रोगियों में दिल की धड़कन (QT interval) की संवेदनशीलता बढ़ सकती है।`
+        : `${medA.brandName} and ${medB.brandName} together require medical review because macrolides with domperidone can increase heart-rhythm (QT) sensitivity in some patients.`,
+      tips: isHi
+        ? [
+            'दोनों दवाएँ एक ही समय पर शुरू करने से पहले अपने डॉक्टर से पुष्टि करें।',
+            'चक्कर आने या दिल की धड़कन तेज होने पर तुरंत चिकित्सकीय सलाह लें।',
+          ]
+        : [
+            'Confirm with your doctor before taking both in the same treatment plan.',
+            'Report any dizziness, fainting, or palpitations immediately.',
+          ],
+      allergyConflicts: [],
+    };
+  }
+
+  const isCalciumAntibiotic =
+    (matchesAnySalt(textA, SALT_GROUPS.calcium) &&
+      matchesAnySalt(textB, SALT_GROUPS.antibioticAffectedByCalcium)) ||
+    (matchesAnySalt(textB, SALT_GROUPS.calcium) &&
+      matchesAnySalt(textA, SALT_GROUPS.antibioticAffectedByCalcium));
+
+  if (isCalciumAntibiotic) {
+    return {
+      score: 64,
+      status: 'caution',
+      severity: 'Moderate (Use With Caution / Doctor Review)',
+      matchedRule: 'CALCIUM_ANTIBIOTIC_SPACING',
+      headline: isHi
+        ? 'मध्यम सावधानी — समय का अंतराल रखें (2 घंटे)'
+        : 'Moderate (Use With Caution / Doctor Review) — Spacing Required',
+      explanation: isHi
+        ? `${medA.brandName} और ${medB.brandName} एक साथ निगलने से कैल्शियम एंटीबायोटिक के अवशोषण को कम कर सकता है।`
+        : `${medA.brandName} and ${medB.brandName} require timing separation because calcium supplements can reduce antibiotic absorption when swallowed together.`,
+      tips: isHi
+        ? [
+            'कैल्शियम और एंटीबायोटिक के बीच कम से कम 2 से 3 घंटे का अंतर रखें।',
+            'सही खुराक समय की पुष्टि अपने डॉक्टर या फार्मासिस्ट से करें।',
+          ]
+        : [
+            'Keep at least a 2–3 hour gap between Calcium and your antibiotic.',
+            'Verify the exact daily schedule with your doctor or pharmacist.',
+          ],
+      allergyConflicts: [],
+    };
+  }
+
+  const hasAlcoholHepaticRisk =
+    matchesAnySalt(textA, SALT_GROUPS.alcoholHepatotoxic) ||
+    matchesAnySalt(textB, SALT_GROUPS.alcoholHepatotoxic);
+
+  const hasSedationRisk =
+    matchesAnySalt(textA, SALT_GROUPS.sedatingAntihistamine) ||
+    matchesAnySalt(textB, SALT_GROUPS.sedatingAntihistamine);
+
+  if (hasAlcoholHepaticRisk || hasSedationRisk) {
+    return {
+      score: 76,
+      status: 'caution',
+      severity: 'Mild (Monitor)',
+      matchedRule: hasAlcoholHepaticRisk
+        ? 'HEPATIC_ALCOHOL_MONITOR'
+        : 'SEDATION_MONITOR',
+      headline: isHi
+        ? 'हल्की सावधानी — निगरानी और परहेज़ रखें'
+        : 'Mild (Monitor) — Lifestyle & Hepatic Precaution',
+      explanation: isHi
+        ? `${medA.brandName} और ${medB.brandName} के बीच कोई गंभीर सीधी प्रतिक्रिया नहीं मिली, लेकिन लिवर की सुरक्षा और नींद/सुस्ती से बचने के लिए शराब से दूर रहें और लक्षणों की निगरानी करें।`
+        : `No high-risk direct drug conflict was flagged between ${medA.brandName} and ${medB.brandName}, however monitor for drowsiness or liver strain and avoid alcohol completely during treatment.`,
+      tips: isHi
+        ? [
+            'दवा चलने के दौरान शराब (alcohol) से पूरी तरह बचें।',
+            'यदि पहले से लिवर रोग या अत्यधिक सुस्ती हो तो डॉक्टर से सलाह लें।',
+          ]
+        : [
+            'Avoid alcohol completely to protect liver health and prevent excess drowsiness.',
+            'Consult your doctor if you have pre-existing liver or kidney conditions.',
+          ],
       allergyConflicts: [],
     };
   }
 
   return {
-    score: 88,
+    score: 90,
     status: 'safe',
-    headline: 'No Major Recorded Interaction Found',
-    explanation: `In our sample reference database, no direct conflict was flagged between ${medA.brandName} and ${medB.brandName}. However, personal health factors always require professional verification.`,
-    tips: [
-      'Follow each medicine’s meal timing (for example, Pan-D before breakfast and Dolo 650 after food).',
-      'Never assume medicines are safe or interchangeable without confirming with your doctor.',
-    ],
+    severity: 'None',
+    matchedRule: 'NO_DIRECT_RULE_HIT',
+    headline: isHi
+      ? 'कोई ज्ञात प्रत्यक्ष अंतःक्रिया नहीं मिली'
+      : 'No Known Direct Salt Interaction Found',
+    explanation: isHi
+      ? `हमारे क्लिनिकल नियम इंजन में ${medA.brandName} और ${medB.brandName} के बीच कोई प्रत्यक्ष टकराव नहीं मिला। फिर भी व्यक्तिगत स्वास्थ्य स्थिति के अनुसार डॉक्टर से पुष्टि करें।`
+      : `In our deterministic salt rule check, no direct conflict was flagged between ${medA.brandName} and ${medB.brandName}. Personal health factors still require professional verification.`,
+    tips: isHi
+      ? [
+          'भोजन से पहले या बाद की सही समय-सारणी का पालन करें।',
+          'अपने डॉक्टर की सलाह के बिना कोई भी दवा न बदलें।',
+        ]
+      : [
+          'Follow each medicine’s meal timing (before vs. after food) carefully.',
+          'Never assume medicines are interchangeable without confirming with your doctor.',
+        ],
     allergyConflicts: [],
   };
 }

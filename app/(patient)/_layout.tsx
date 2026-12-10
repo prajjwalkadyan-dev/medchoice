@@ -22,20 +22,26 @@ export default function PatientTabLayout() {
         tabBarActiveTintColor: THEME_COLORS.primaryDark,
         tabBarInactiveTintColor: THEME_COLORS.textMuted,
         tabBarHideOnKeyboard: false,
-        tabBarAllowFontScaling: false,
+        tabBarAllowFontScaling: true,
         sceneStyle: { backgroundColor: THEME_COLORS.canvas },
         tabBarStyle: {
           backgroundColor: THEME_COLORS.surface,
           borderTopColor: THEME_COLORS.surfaceBorder,
           borderTopWidth: 1,
-          height: 62 + insets.bottom,
-          paddingTop: 6,
-          paddingBottom: Math.max(insets.bottom, 8),
+          minHeight: 70 + insets.bottom,
+          paddingTop: 8,
+          paddingBottom: Math.max(insets.bottom, 10),
           elevation: 8,
+        },
+        tabBarItemStyle: {
+          paddingVertical: 2,
+          minHeight: 54,
         },
         tabBarLabelStyle: {
           fontSize: 12,
+          lineHeight: 16,
           fontWeight: '700',
+          marginTop: 2,
         },
       }}
     >

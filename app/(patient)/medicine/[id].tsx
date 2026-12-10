@@ -252,21 +252,22 @@ export default function MedicineDetailScreen() {
             <MedicineDetailContent
               medicine={medicine}
               patientAllergies={allergies}
+              showAlternatives={false}
             />
 
-            {/* Same Active Salt Alternatives */}
+            {/* Generic & Branded Alternatives Comparison */}
             <SurfaceCard className="gap-3">
               <View className="flex-row items-center gap-2">
                 <BadgePercent size={20} color={THEME_COLORS.primaryDark} />
                 <Text className="text-lg font-bold text-navy flex-1">
-                  Same Active Salt Alternatives
+                  Generic & Branded Alternatives
                 </Text>
               </View>
 
               <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl p-3 flex-row items-start gap-2">
                 <ShieldAlert size={18} color={THEME_COLORS.softOrangeText} />
                 <Text className="flex-1 text-base font-medium text-soft-orange-text leading-6">
-                  Confirm with your doctor or pharmacist before switching brands.
+                  Confirm any generic or brand substitution with your prescribing doctor or licensed pharmacist.
                 </Text>
               </View>
 

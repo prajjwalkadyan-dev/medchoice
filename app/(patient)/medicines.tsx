@@ -44,6 +44,12 @@ import {
   SurfaceCard,
   THEME_COLORS,
 } from '@/components/carevault-ui';
+import {
+  AppCard,
+  EmptyState,
+  StatusBadge,
+  WarningBanner,
+} from '@/components/ui';
 import { MedchoiceLogo } from '@/components/medchoice-logo';
 import { MedicineDetailContent } from '@/components/medicine-detail-content';
 import { MedicineScannerModal } from '@/components/medicine-scanner-modal';
@@ -52,10 +58,7 @@ import { PillReminderModal } from '@/components/pill-reminder-modal';
 import { useAuth } from '@/context/auth-context';
 import { useFamily } from '@/context/family-context';
 import { recordRecentMedicine } from '@/lib/ecosystem-store';
-import {
-  DEFAULT_PATIENT_PROFILE,
-  loadPatientProfile,
-} from '@/lib/health-locker';
+import { loadPatientProfile } from '@/lib/health-locker';
 import {
   mapCatalogMedicineToVerdict,
   type MedicineVerdict,
@@ -112,9 +115,10 @@ function MedicineCardSkeleton() {
 export default function PatientMedicinesScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ q?: string; openId?: string }>();
-  const { displayName } = useAuth();
+  const { user, displayName } = useAuth();
   const { activeMemberId, seniorMode, bodyTextClass, speechLanguage } =
     useFamily();
+  const userId = user?.id ?? null;
 
   const [activeTab, setActiveTab] = useState<ExplorerTab>('search');
   const [scannerVisible, setScannerVisible] = useState(false);
@@ -143,9 +147,7 @@ export default function PatientMedicinesScreen() {
 
   const [medAId, setMedAId] = useState<string>(FALLBACK_MEDICINES[0].id);
   const [medBId, setMedBId] = useState<string>(FALLBACK_MEDICINES[1].id);
-  const [patientAllergies, setPatientAllergies] = useState<string[]>(
-    DEFAULT_PATIENT_PROFILE.allergies
-  );
+  const [patientAllergies, setPatientAllergies] = useState<string[]>([]);
 
   // Universal Real-Time Medicine Verdict + English | हिंदी State
   const [medLang, setMedLang] = useState<VerdictLanguage>('en');
@@ -260,7 +262,7 @@ export default function PatientMedicinesScreen() {
     lastLookupKeyRef.current = `${q.toLowerCase()}__${lang}`;
     setAiLookingUp(true);
     setAiError(null);
-    const res = await searchMedicineRealtime(q, patientAllergies, lang);
+    const res = await searchMedicineRealtime(q, patientAllergies, lang, userId);
     setAiLookingUp(false);
 
     if (res.error && !res.verdict) {
@@ -300,14 +302,18 @@ export default function PatientMedicinesScreen() {
     useCallback(() => {
       let active = true;
       async function loadAllergies() {
-        const profile = await loadPatientProfile(displayName, activeMemberId);
+        const profile = await loadPatientProfile(
+          displayName,
+          activeMemberId,
+          userId
+        );
         if (active) setPatientAllergies(profile.allergies);
       }
       void loadAllergies();
       return () => {
         active = false;
       };
-    }, [displayName, activeMemberId])
+    }, [displayName, activeMemberId, userId])
   );
 
   // Multi-layer Universal Medicine Search Engine (Local -> Brand Resolver -> RxNorm/OpenFDA -> AsyncStorage Cache)
@@ -408,8 +414,8 @@ export default function PatientMedicinesScreen() {
 
   const compatibility = useMemo(() => {
     if (!medA || !medB) return null;
-    return checkMedicineCompatibility(medA, medB, patientAllergies);
-  }, [medA, medB, patientAllergies]);
+    return checkMedicineCompatibility(medA, medB, patientAllergies, medLang);
+  }, [medA, medB, patientAllergies, medLang]);
 
   if (openedCardState) {
     const sameSaltAlts = openedCardState.medicine
@@ -464,7 +470,8 @@ export default function PatientMedicinesScreen() {
                 void searchMedicineRealtime(
                   openedCardState.verdict.medicineName,
                   patientAllergies,
-                  'hi'
+                  'hi',
+                  userId
                 ).then((res) => {
                   if (res.verdict) {
                     setOpenedCardState((prev) =>
@@ -528,6 +535,7 @@ export default function PatientMedicinesScreen() {
           verdict={openedCardState.verdict}
           sourceLabel={openedCardState.sourceLabel}
           language={medLang}
+          hideAlternatives={sameSaltAlts.length > 0}
           onFindDoctors={(condition) => {
             closeOpenedVerdict();
             router.push({
@@ -542,7 +550,7 @@ export default function PatientMedicinesScreen() {
             <View className="flex-row items-center gap-2">
               <BadgePercent size={20} color={THEME_COLORS.primaryDark} />
               <Text className="text-lg font-bold text-navy flex-1">
-                Same Active Salt Alternatives
+                Generic &amp; Branded Alternatives
               </Text>
             </View>
             {sameSaltAlts.map((alt) => (
@@ -799,11 +807,11 @@ export default function PatientMedicinesScreen() {
           ) : null}
 
           {aiError ? (
-            <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl p-3.5">
-              <Text className="text-base font-medium text-soft-orange-text leading-6">
-                {aiError}
-              </Text>
-            </View>
+            <WarningBanner
+              tone="interaction"
+              title="Clinical Lookup Notice"
+              message={aiError}
+            />
           ) : null}
 
           {/* Universal Medicine Verdict (Header -> Treats -> Avoid If -> Mfg/Expiry -> How to Use -> Additional Info) */}
@@ -961,30 +969,20 @@ export default function PatientMedicinesScreen() {
                 const isLiveFda = item.id.startsWith('fda-');
 
                 return (
-                  <Pressable
+                  <AppCard
                     key={item.id}
+                    level="primary"
                     onPress={() => openMedicineCardVerdict(item)}
-                    className="bg-surface border border-surface-border rounded-2xl p-4 gap-2 active:bg-slate-50"
+                    accessibilityLabel={`View safety guide for ${item.brandName}`}
                   >
                     <View className="flex-row items-center justify-between gap-2">
-                      <Text className="text-[18px] font-bold text-navy flex-1">
+                      <Text className="text-[18px] font-bold text-[#0F294A] flex-1">
                         {item.brandName}
                       </Text>
-                      <View
-                        className={`px-3 py-1 rounded-full border ${
-                          isOtc
-                            ? 'bg-mint border-primary-border'
-                            : 'bg-soft-orange-bg border-soft-orange-border'
-                        }`}
-                      >
-                        <Text
-                          className={`text-base font-semibold ${
-                            isOtc ? 'text-primary-dark' : 'text-soft-orange-text'
-                          }`}
-                        >
-                          {item.prescriptionType}
-                        </Text>
-                      </View>
+                      <StatusBadge
+                        label={item.prescriptionType}
+                        variant={isOtc ? 'otc' : 'rx'}
+                      />
                     </View>
 
                     <View className="flex-row flex-wrap items-center gap-2">
@@ -998,7 +996,7 @@ export default function PatientMedicinesScreen() {
                         }}
                         className="flex-row items-center gap-1.5 bg-canvas border border-surface-border"
                       >
-                        <Pill size={15} color={THEME_COLORS.primaryDark} />
+                        <Pill size={15} color="#0D9488" />
                         <Text
                           numberOfLines={2}
                           ellipsizeMode="tail"
@@ -1010,25 +1008,15 @@ export default function PatientMedicinesScreen() {
                       </View>
 
                       {isLiveFda ? (
-                        <View
-                          style={{
-                            maxWidth: '100%',
-                            alignSelf: 'flex-start',
-                            borderRadius: 10,
-                            paddingHorizontal: 10,
-                            paddingVertical: 6,
-                          }}
-                          className="flex-row items-center gap-1 bg-mint border border-primary-border"
-                        >
-                          <Globe size={14} color={THEME_COLORS.primaryDark} />
-                          <Text className="text-base font-semibold text-primary-dark">
-                            OpenFDA Label
-                          </Text>
-                        </View>
+                        <StatusBadge
+                          label="OpenFDA Label"
+                          variant="verified"
+                          icon={<Globe size={13} color="#0B6B5F" />}
+                        />
                       ) : null}
                     </View>
 
-                    <Text className="text-base text-slate-600">
+                    <Text className="text-sm font-medium text-slate-600">
                       {item.dosageForm} • {item.manufacturer}
                     </Text>
 
@@ -1041,7 +1029,7 @@ export default function PatientMedicinesScreen() {
                       </Text>
                       <ChevronRight size={22} color={THEME_COLORS.textMuted} />
                     </View>
-                  </Pressable>
+                  </AppCard>
                 );
               })}
 
@@ -1049,14 +1037,20 @@ export default function PatientMedicinesScreen() {
               !liveSearching &&
               !aiLookingUp &&
               !aiVerdict ? (
-                <SurfaceCard className="items-center py-6 gap-2">
-                  <Text className="text-lg font-bold text-navy text-center">
-                    No catalog matches for &ldquo;{query.trim()}&rdquo;
-                  </Text>
-                  <Text className="text-base text-slate-600 text-center leading-6">
-                    Check the spelling on your medicine strip or tap the camera button above to scan the pack directly.
-                  </Text>
-                </SurfaceCard>
+                <EmptyState
+                  icon={<Pill size={26} color="#0D9488" />}
+                  title={`No catalog matches for "${query.trim()}"`}
+                  description="Check the spelling on your medicine strip, clear your search filter, or scan the pack with your camera."
+                  actionLabel={query.trim() ? 'Clear Search' : 'Scan Medicine Strip'}
+                  onActionPress={() => {
+                    if (query.trim()) {
+                      setQuery('');
+                      setSelectedChip('All');
+                    } else {
+                      setScannerVisible(true);
+                    }
+                  }}
+                />
               ) : null}
             </View>
           )}
@@ -1218,6 +1212,58 @@ export default function PatientMedicinesScreen() {
                   : 'bg-allergy-bg border-allergy-border'
             }`}
           >
+            <View className="flex-row items-center justify-between gap-2">
+              <View
+                style={{ borderRadius: 10, paddingHorizontal: 10, paddingVertical: 4 }}
+                className={
+                  compatibility.severity.startsWith('Severe')
+                    ? 'bg-red-700'
+                    : compatibility.severity.startsWith('Moderate')
+                      ? 'bg-amber-700'
+                      : compatibility.severity.startsWith('Mild')
+                        ? 'bg-slate-700'
+                        : 'bg-primary-dark'
+                }
+              >
+                <Text className="text-xs font-extrabold text-white">
+                  {compatibility.severity === 'None'
+                    ? 'Severity: None Flagged'
+                    : `Severity: ${compatibility.severity}`}
+                </Text>
+              </View>
+
+              <View className="flex-row bg-white/80 border border-surface-border rounded-lg p-0.5 gap-1">
+                <Pressable
+                  onPress={() => setMedLang('en')}
+                  className={`px-2 py-0.5 rounded-md ${
+                    medLang === 'en' ? 'bg-navy' : 'bg-transparent'
+                  }`}
+                >
+                  <Text
+                    className={`text-xs font-bold ${
+                      medLang === 'en' ? 'text-white' : 'text-navy'
+                    }`}
+                  >
+                    EN
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => setMedLang('hi')}
+                  className={`px-2 py-0.5 rounded-md ${
+                    medLang === 'hi' ? 'bg-navy' : 'bg-transparent'
+                  }`}
+                >
+                  <Text
+                    className={`text-xs font-bold ${
+                      medLang === 'hi' ? 'text-white' : 'text-navy'
+                    }`}
+                  >
+                    हिंदी
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+
             <View className="flex-row items-center justify-between gap-2">
               <View className="flex-row items-center gap-2 flex-1">
                 {compatibility.status === 'safe' ? (

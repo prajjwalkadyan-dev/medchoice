@@ -1,12 +1,30 @@
-import { BadgeCheck, Share2, ShieldCheck } from 'lucide-react-native';
-import React, { useMemo } from 'react';
+import {
+  AlertTriangle,
+  BadgeCheck,
+  Clock3,
+  FileText,
+  RefreshCw,
+  Share2,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react-native';
+import React, { useMemo, useState } from 'react';
 import { Share, Text, View } from 'react-native';
 import Svg, { Rect } from 'react-native-svg';
 
 import { PrimaryButton, SurfaceCard, THEME_COLORS } from '@/components/carevault-ui';
+import {
+  type BackendPrescriptionQrCheck,
+  type PrescriptionVerificationStatus,
+  verifyPrescriptionByQrCode,
+} from '@/lib/health-locker';
 
 interface QrPrescriptionCardProps {
   verificationId: string;
+  verificationToken?: string | null;
+  prescriptionStatus?: PrescriptionVerificationStatus;
+  verifiedByDoctorId?: string | null;
+  verifiedAt?: string | null;
   doctorName: string;
   doctorRegNumber: string;
   clinicName: string;
@@ -91,6 +109,10 @@ function QrVerificationMatrix({ value }: { value: string }) {
 
 export function QrPrescriptionCard({
   verificationId,
+  verificationToken,
+  prescriptionStatus = 'generated',
+  verifiedByDoctorId,
+  verifiedAt,
   doctorName,
   doctorRegNumber,
   clinicName,
@@ -100,13 +122,46 @@ export function QrPrescriptionCard({
   medicines,
   advice,
 }: QrPrescriptionCardProps) {
+  const [checkingBackend, setCheckingBackend] = useState(false);
+  const [backendResult, setBackendResult] =
+    useState<BackendPrescriptionQrCheck | null>(null);
+
+  const effectiveStatus: PrescriptionVerificationStatus =
+    backendResult?.found && backendResult.status !== 'not_found' && backendResult.status !== 'unverified_offline'
+      ? backendResult.status
+      : prescriptionStatus;
+  const effectiveVerifiedBy = backendResult
+    ? backendResult.verifiedByDoctorId ?? null
+    : verifiedByDoctorId ?? null;
+  const isAuthoritativelyVerified =
+    backendResult !== null
+      ? backendResult.verified
+      : effectiveStatus === 'verified' && Boolean(effectiveVerifiedBy);
+
+  async function handleVerifyBackend() {
+    setCheckingBackend(true);
+    const res = await verifyPrescriptionByQrCode(
+      verificationToken || verificationId
+    );
+    setBackendResult(res);
+    setCheckingBackend(false);
+  }
+
   async function handleShareRx() {
     const medsText = medicines
       .map((m, i) => `${i + 1}. ${m.name} — ${m.dosage}`)
       .join('\n');
 
+    const statusLabel = isAuthoritativelyVerified
+      ? 'VERIFIED BY REGISTERED DOCTOR'
+      : effectiveStatus === 'pending_verification'
+        ? 'PENDING BACKEND VERIFICATION'
+        : effectiveStatus === 'rejected'
+          ? 'VERIFICATION REJECTED'
+          : 'SELF-GENERATED / UNVERIFIED';
+
     const message = [
-      `MEDCHOICE VERIFIED DIGITAL PRESCRIPTION`,
+      `MEDCHOICE DIGITAL PRESCRIPTION (${statusLabel})`,
       `Verification ID: ${verificationId}`,
       `Date: ${issuedDate}`,
       patientName ? `Patient: ${patientName}` : null,
@@ -133,15 +188,38 @@ export function QrPrescriptionCard({
 
   return (
     <SurfaceCard className="border-2 border-primary-border gap-3.5">
-      {/* Top Verified Rx Header + QR Matrix */}
+      {/* Top Rx Status Header + QR Matrix */}
       <View className="flex-row items-start justify-between gap-3">
         <View className="flex-1 gap-1.5">
-          <View className="flex-row items-center self-start gap-1.5 bg-mint border border-primary-border px-3 py-1 rounded-full">
-            <ShieldCheck size={15} color={THEME_COLORS.primaryDark} />
-            <Text className="text-base font-bold text-primary-dark">
-              QR-Verified Digital Rx
-            </Text>
-          </View>
+          {isAuthoritativelyVerified ? (
+            <View className="flex-row items-center self-start gap-1.5 bg-benefit-bg border border-benefit-border px-3 py-1 rounded-full">
+              <ShieldCheck size={15} color={THEME_COLORS.benefitText} />
+              <Text className="text-base font-bold text-benefit-text">
+                Verified Doctor Rx
+              </Text>
+            </View>
+          ) : effectiveStatus === 'pending_verification' ? (
+            <View className="flex-row items-center self-start gap-1.5 bg-soft-orange-bg border border-soft-orange-border px-3 py-1 rounded-full">
+              <Clock3 size={15} color={THEME_COLORS.softOrangeText} />
+              <Text className="text-base font-bold text-soft-orange-text">
+                Pending Verification
+              </Text>
+            </View>
+          ) : effectiveStatus === 'rejected' ? (
+            <View className="flex-row items-center self-start gap-1.5 bg-allergy-bg border border-allergy-border px-3 py-1 rounded-full">
+              <ShieldAlert size={15} color={THEME_COLORS.warningText} />
+              <Text className="text-base font-bold text-allergy-text">
+                Verification Rejected
+              </Text>
+            </View>
+          ) : (
+            <View className="flex-row items-center self-start gap-1.5 bg-slate-100 border border-slate-200 px-3 py-1 rounded-full">
+              <FileText size={15} color={THEME_COLORS.textSecondary} />
+              <Text className="text-base font-bold text-slate-700">
+                Self-Generated / Uploaded Rx
+              </Text>
+            </View>
+          )}
 
           <Text className="text-lg font-extrabold text-navy">
             {verificationId}
@@ -151,19 +229,70 @@ export function QrPrescriptionCard({
           <View className="flex-row items-center gap-1.5">
             <BadgeCheck size={15} color={THEME_COLORS.primaryDark} />
             <Text className="text-base font-medium text-primary-dark">
-              NMC Reg: {doctorRegNumber}
+              Reg: {doctorRegNumber || 'Unverified'}
             </Text>
           </View>
           <Text className="text-base text-slate-600">
             {clinicName} • {issuedDate}
           </Text>
+          {(backendResult?.verifiedAt || verifiedAt) && isAuthoritativelyVerified ? (
+            <Text className="text-sm font-medium text-benefit-text">
+              Backend signed:{' '}
+              {new Date(
+                backendResult?.verifiedAt || verifiedAt || ''
+              ).toLocaleString()}
+            </Text>
+          ) : null}
         </View>
 
         <View className="items-center gap-1">
-          <QrVerificationMatrix value={verificationId} />
+          <QrVerificationMatrix
+            value={
+              verificationToken
+                ? `${verificationId}|${verificationToken}`
+                : verificationId
+            }
+          />
           <Text className="text-xs font-bold text-navy">SCAN TO VERIFY</Text>
         </View>
       </View>
+
+      {/* Authoritative Backend QR Check Result Banner */}
+      {backendResult ? (
+        <View
+          className={`rounded-xl border p-3 flex-row items-start gap-2.5 ${
+            backendResult.verified
+              ? 'bg-benefit-bg border-benefit-border'
+              : backendResult.offlineOrError
+                ? 'bg-soft-orange-bg border-soft-orange-border'
+                : 'bg-allergy-bg border-allergy-border'
+          }`}
+        >
+          {backendResult.verified ? (
+            <ShieldCheck size={18} color={THEME_COLORS.benefitText} />
+          ) : (
+            <AlertTriangle
+              size={18}
+              color={
+                backendResult.offlineOrError
+                  ? THEME_COLORS.softOrangeText
+                  : THEME_COLORS.warningText
+              }
+            />
+          )}
+          <Text
+            className={`flex-1 text-sm font-semibold leading-5 ${
+              backendResult.verified
+                ? 'text-benefit-text'
+                : backendResult.offlineOrError
+                  ? 'text-soft-orange-text'
+                  : 'text-allergy-text'
+            }`}
+          >
+            {backendResult.message}
+          </Text>
+        </View>
+      ) : null}
 
       {/* Diagnosis & Prescribed Medicines */}
       <View className="bg-canvas border border-surface-border rounded-xl p-3 gap-2">
@@ -195,6 +324,14 @@ export function QrPrescriptionCard({
           </Text>
         ) : null}
       </View>
+
+      <PrimaryButton
+        label="Verify Authenticity via Backend"
+        variant="outline"
+        loading={checkingBackend}
+        icon={<RefreshCw size={17} color={THEME_COLORS.navy} />}
+        onPress={() => void handleVerifyBackend()}
+      />
 
       <PrimaryButton
         label="Share / Export Rx Summary"

@@ -7,11 +7,15 @@ import React, {
 } from 'react';
 
 import {
-  EMERGENCY_SOS_ASYNC_KEY,
+  EMERGENCY_CARD_SCOPE,
   type OfflineEmergencySosSnapshot,
   useAuth,
 } from '@/context/auth-context';
-import { readJsonStore, writeJsonStore } from '@/lib/local-store';
+import {
+  readScopedJsonStore,
+  writeScopedJsonStore,
+} from '@/lib/local-store';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 
 export interface FamilyMember {
   id: string;
@@ -23,6 +27,11 @@ export interface FamilyMember {
   emergencyContactName: string;
   emergencyPhone: string;
   chronicConditions: string[];
+  isEmergencyVerified: boolean;
+  emergencyVerifiedAt: string | null;
+  consentGranted: boolean;
+  consentGrantedAt: string | null;
+  sharedWithDoctors: boolean;
 }
 
 export interface AddFamilyMemberInput {
@@ -34,59 +43,33 @@ export interface AddFamilyMemberInput {
   emergencyContactName: string;
   emergencyPhone: string;
   chronicConditionsText: string;
+  consentGranted?: boolean;
+  sharedWithDoctors?: boolean;
 }
 
 export type SpeechLanguage = 'en-IN' | 'hi-IN';
 
-const FAMILY_MEMBERS_KEY = 'medchoice_family_members_v1';
-const ACTIVE_MEMBER_KEY = 'medchoice_active_family_member_v1';
-const SENIOR_MODE_KEY = 'medchoice_senior_mode_v1';
-const SPEECH_LANG_KEY = 'medchoice_speech_lang_v1';
+const FAMILY_MEMBERS_SCOPE = 'family_profiles';
+const ACTIVE_MEMBER_SCOPE = 'active_family_member';
+const SENIOR_MODE_SCOPE = 'senior_mode';
+const SPEECH_LANG_SCOPE = 'speech_lang';
 
 export const DEFAULT_FAMILY_MEMBERS: FamilyMember[] = [
   {
     id: 'self',
     label: 'Self',
-    fullName: 'Aarav Sharma',
+    fullName: '',
     relation: 'Self',
-    age: 58,
-    bloodGroup: 'O+',
-    emergencyContactName: 'Ananya Sharma (Daughter)',
-    emergencyPhone: '+919820011223',
-    chronicConditions: ['Mild Hypertension'],
-  },
-  {
-    id: 'mom',
-    label: 'Mom',
-    fullName: 'Sunita Sharma',
-    relation: 'Mother',
-    age: 74,
-    bloodGroup: 'B+',
-    emergencyContactName: 'Aarav Sharma (Son)',
-    emergencyPhone: '+919876543210',
-    chronicConditions: ['Type 2 Diabetes', 'Osteopenia'],
-  },
-  {
-    id: 'dad',
-    label: 'Dad',
-    fullName: 'Rajesh Sharma',
-    relation: 'Father',
-    age: 78,
-    bloodGroup: 'A+',
-    emergencyContactName: 'Aarav Sharma (Son)',
-    emergencyPhone: '+919876543210',
-    chronicConditions: ['Hypertension', 'Acid Reflux (GERD)'],
-  },
-  {
-    id: 'grandmother',
-    label: 'Grandmother',
-    fullName: 'Kamala Devi',
-    relation: 'Grandmother',
-    age: 86,
-    bloodGroup: 'O+',
-    emergencyContactName: 'Aarav Sharma (Grandson)',
-    emergencyPhone: '+919876543210',
-    chronicConditions: ['Joint Arthritis', 'Dust Sensitivity'],
+    age: 0,
+    bloodGroup: '',
+    emergencyContactName: '',
+    emergencyPhone: '',
+    chronicConditions: [],
+    isEmergencyVerified: false,
+    emergencyVerifiedAt: null,
+    consentGranted: false,
+    consentGrantedAt: null,
+    sharedWithDoctors: false,
   },
 ];
 
@@ -96,6 +79,11 @@ interface FamilyContextValue {
   activeMemberId: string;
   selectMember: (memberId: string) => Promise<void>;
   addMember: (input: AddFamilyMemberInput) => Promise<FamilyMember>;
+  confirmEmergencyDetails: (memberId: string) => Promise<void>;
+  updateMemberConsent: (
+    memberId: string,
+    patch: { consentGranted?: boolean; sharedWithDoctors?: boolean }
+  ) => Promise<void>;
   seniorMode: boolean;
   toggleSeniorMode: () => Promise<void>;
   speechLanguage: SpeechLanguage;
@@ -106,8 +94,64 @@ interface FamilyContextValue {
 
 const FamilyContext = createContext<FamilyContextValue | null>(null);
 
+function normalizeMember(raw: Partial<FamilyMember>): FamilyMember {
+  return {
+    id: String(raw.id || 'self'),
+    label: String(raw.label || 'Self'),
+    fullName: String(raw.fullName || ''),
+    relation: String(raw.relation || 'Self'),
+    age: typeof raw.age === 'number' && Number.isFinite(raw.age) ? raw.age : 0,
+    bloodGroup: String(raw.bloodGroup || ''),
+    emergencyContactName: String(raw.emergencyContactName || ''),
+    emergencyPhone: String(raw.emergencyPhone || ''),
+    chronicConditions: Array.isArray(raw.chronicConditions)
+      ? raw.chronicConditions.map(String)
+      : [],
+    isEmergencyVerified: Boolean(raw.isEmergencyVerified),
+    emergencyVerifiedAt: raw.emergencyVerifiedAt ?? null,
+    consentGranted: Boolean(raw.consentGranted),
+    consentGrantedAt: raw.consentGrantedAt ?? null,
+    sharedWithDoctors:
+      Boolean(raw.consentGranted) && Boolean(raw.sharedWithDoctors),
+  };
+}
+
+async function upsertMemberToSupabase(
+  userId: string,
+  member: FamilyMember
+): Promise<void> {
+  if (!isSupabaseConfigured || !userId.trim()) return;
+  try {
+    await supabase.from('family_members').upsert(
+      {
+        user_id: userId,
+        member_slug: member.id,
+        label: member.label,
+        full_name: member.fullName,
+        relation: member.relation,
+        age: member.age > 0 ? member.age : null,
+        blood_group: member.bloodGroup || null,
+        emergency_contact_name: member.emergencyContactName || null,
+        emergency_phone: member.emergencyPhone || null,
+        chronic_conditions: member.chronicConditions,
+        is_emergency_verified: member.isEmergencyVerified,
+        emergency_verified_at: member.emergencyVerifiedAt,
+        consent_granted: member.consentGranted,
+        consent_granted_at: member.consentGrantedAt,
+        shared_with_doctors: member.sharedWithDoctors,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id,member_slug' }
+    );
+  } catch {
+    // Saved locally in user-scoped AsyncStorage
+  }
+}
+
 export function FamilyProvider({ children }: { children: React.ReactNode }) {
-  const { profile: authProfile } = useAuth();
+  const { user, profile: authProfile } = useAuth();
+  const userId = user?.id ?? null;
+
   const [members, setMembers] = useState<FamilyMember[]>(
     DEFAULT_FAMILY_MEMBERS
   );
@@ -119,29 +163,99 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
 
+    if (!userId) {
+      setMembers(DEFAULT_FAMILY_MEMBERS);
+      setActiveMemberId('self');
+      setSeniorMode(false);
+      setSpeechLanguageState('en-IN');
+      return () => {
+        active = false;
+      };
+    }
+
     async function hydrate() {
-      const [storedMembers, storedActiveId, storedSenior, storedLang, sosCache] =
-        await Promise.all([
-          readJsonStore<FamilyMember[]>(
-            FAMILY_MEMBERS_KEY,
-            DEFAULT_FAMILY_MEMBERS
-          ),
-          readJsonStore<string>(ACTIVE_MEMBER_KEY, 'self'),
-          readJsonStore<boolean>(SENIOR_MODE_KEY, false),
-          readJsonStore<SpeechLanguage>(SPEECH_LANG_KEY, 'en-IN'),
-          readJsonStore<OfflineEmergencySosSnapshot | null>(
-            EMERGENCY_SOS_ASYNC_KEY,
-            null
-          ),
-        ]);
+      const [
+        storedMembers,
+        storedActiveId,
+        storedSenior,
+        storedLang,
+        sosCache,
+        remoteRes,
+      ] = await Promise.all([
+        readScopedJsonStore<FamilyMember[]>(
+          userId,
+          FAMILY_MEMBERS_SCOPE,
+          DEFAULT_FAMILY_MEMBERS
+        ),
+        readScopedJsonStore<string>(userId, ACTIVE_MEMBER_SCOPE, 'self'),
+        readScopedJsonStore<boolean>(userId, SENIOR_MODE_SCOPE, false),
+        readScopedJsonStore<SpeechLanguage>(
+          userId,
+          SPEECH_LANG_SCOPE,
+          'en-IN'
+        ),
+        readScopedJsonStore<OfflineEmergencySosSnapshot | null>(
+          userId,
+          EMERGENCY_CARD_SCOPE,
+          null,
+          'self'
+        ),
+        isSupabaseConfigured
+          ? supabase
+              .from('family_members')
+              .select('*')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: true })
+          : Promise.resolve({ data: null, error: null }),
+      ]);
 
       if (!active) return;
-      let nextMembers =
-        Array.isArray(storedMembers) && storedMembers.length > 0
-          ? storedMembers
-          : DEFAULT_FAMILY_MEMBERS;
 
-      if (sosCache) {
+      const remoteRows = Array.isArray(remoteRes?.data) ? remoteRes.data : [];
+      let nextMembers: FamilyMember[];
+
+      if (remoteRows.length > 0) {
+        nextMembers = remoteRows.map((row: Record<string, unknown>) =>
+          normalizeMember({
+            id: String(row.member_slug || row.id || 'self'),
+            label: String(row.label || 'Self'),
+            fullName: String(row.full_name || ''),
+            relation: String(row.relation || 'Self'),
+            age: typeof row.age === 'number' ? row.age : 0,
+            bloodGroup: row.blood_group ? String(row.blood_group) : '',
+            emergencyContactName: row.emergency_contact_name
+              ? String(row.emergency_contact_name)
+              : '',
+            emergencyPhone: row.emergency_phone
+              ? String(row.emergency_phone)
+              : '',
+            chronicConditions: Array.isArray(row.chronic_conditions)
+              ? row.chronic_conditions.map(String)
+              : [],
+            isEmergencyVerified: Boolean(row.is_emergency_verified),
+            emergencyVerifiedAt: row.emergency_verified_at
+              ? String(row.emergency_verified_at)
+              : null,
+            consentGranted: Boolean(row.consent_granted),
+            consentGrantedAt: row.consent_granted_at
+              ? String(row.consent_granted_at)
+              : null,
+            sharedWithDoctors: Boolean(row.shared_with_doctors),
+          })
+        );
+      } else {
+        nextMembers = (
+          Array.isArray(storedMembers) && storedMembers.length > 0
+            ? storedMembers
+            : DEFAULT_FAMILY_MEMBERS
+        ).map(normalizeMember);
+      }
+
+      if (!nextMembers.some((m) => m.id === 'self')) {
+        nextMembers = [DEFAULT_FAMILY_MEMBERS[0], ...nextMembers];
+      }
+
+      if (sosCache?.isEmergencyVerified) {
         const phoneMatch = sosCache.emergencyContact.match(/\+?\d[\d\s-]{7,}/);
         const parsedPhone = phoneMatch ? phoneMatch[0].trim() : '';
         const parsedName = sosCache.emergencyContact
@@ -163,12 +277,16 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
                     : m.chronicConditions,
                 emergencyContactName: parsedName || m.emergencyContactName,
                 emergencyPhone: parsedPhone || m.emergencyPhone,
+                isEmergencyVerified: true,
+                emergencyVerifiedAt:
+                  sosCache.emergencyVerifiedAt ?? m.emergencyVerifiedAt,
               }
             : m
         );
       }
 
       setMembers(nextMembers);
+      await writeScopedJsonStore(userId, FAMILY_MEMBERS_SCOPE, nextMembers);
       if (storedActiveId) {
         setActiveMemberId(storedActiveId);
       }
@@ -182,10 +300,10 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
-    if (!authProfile) return;
+    if (!authProfile || !userId) return;
     const rawContact = authProfile.emergency_contact ?? '';
     const phoneMatch = rawContact.match(/\+?\d[\d\s-]{7,}/);
     const parsedPhone = phoneMatch ? phoneMatch[0].trim() : '';
@@ -200,23 +318,23 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
         m.id === 'self'
           ? {
               ...m,
-              fullName: authProfile.full_name || m.fullName,
-              age:
-                authProfile.age && authProfile.age > 0 ? authProfile.age : m.age,
-              bloodGroup: authProfile.blood_group || m.bloodGroup,
-              chronicConditions:
-                authProfile.chronic_conditions.length > 0
-                  ? authProfile.chronic_conditions
-                  : m.chronicConditions,
-              emergencyContactName: parsedName || m.emergencyContactName,
-              emergencyPhone: parsedPhone || m.emergencyPhone,
+              fullName: authProfile.full_name || authProfile.email || '',
+              age: authProfile.age && authProfile.age > 0 ? authProfile.age : 0,
+              bloodGroup: authProfile.blood_group?.trim() || '',
+              chronicConditions: authProfile.chronic_conditions ?? [],
+              emergencyContactName: parsedName,
+              emergencyPhone: parsedPhone,
             }
           : m
       );
-      void writeJsonStore(FAMILY_MEMBERS_KEY, next);
+      void writeScopedJsonStore(userId, FAMILY_MEMBERS_SCOPE, next);
+      const selfMember = next.find((m) => m.id === 'self');
+      if (selfMember) {
+        void upsertMemberToSupabase(userId, selfMember);
+      }
       return next;
     });
-  }, [authProfile]);
+  }, [authProfile, userId]);
 
   const activeMember = useMemo(
     () => members.find((m) => m.id === activeMemberId) ?? members[0],
@@ -225,7 +343,9 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
 
   async function selectMember(memberId: string) {
     setActiveMemberId(memberId);
-    await writeJsonStore(ACTIVE_MEMBER_KEY, memberId);
+    if (userId) {
+      await writeScopedJsonStore(userId, ACTIVE_MEMBER_SCOPE, memberId);
+    }
   }
 
   async function addMember(
@@ -241,41 +361,165 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
       ? `${cleanId}-${Date.now().toString().slice(-4)}`
       : cleanId;
 
+    const consentGranted = Boolean(input.consentGranted);
     const created: FamilyMember = {
       id: uniqueId,
       label: input.label.trim(),
       fullName: input.fullName.trim() || input.label.trim(),
       relation: input.relation.trim() || input.label.trim(),
-      age: Number.isFinite(input.age) && input.age > 0 ? input.age : 60,
-      bloodGroup: input.bloodGroup.trim() || 'O+',
-      emergencyContactName:
-        input.emergencyContactName.trim() || 'Aarav Sharma (Family)',
-      emergencyPhone: input.emergencyPhone.trim() || '+919876543210',
+      age: Number.isFinite(input.age) && input.age > 0 ? input.age : 0,
+      bloodGroup: input.bloodGroup.trim(),
+      emergencyContactName: input.emergencyContactName.trim(),
+      emergencyPhone: input.emergencyPhone.trim(),
       chronicConditions: input.chronicConditionsText
         .split(',')
         .map((c) => c.trim())
         .filter(Boolean),
+      isEmergencyVerified: false,
+      emergencyVerifiedAt: null,
+      consentGranted,
+      consentGrantedAt: consentGranted ? new Date().toISOString() : null,
+      sharedWithDoctors: consentGranted && Boolean(input.sharedWithDoctors),
     };
 
     const next = [...members, created];
     setMembers(next);
     setActiveMemberId(created.id);
-    await Promise.all([
-      writeJsonStore(FAMILY_MEMBERS_KEY, next),
-      writeJsonStore(ACTIVE_MEMBER_KEY, created.id),
-    ]);
+    if (userId) {
+      await Promise.all([
+        writeScopedJsonStore(userId, FAMILY_MEMBERS_SCOPE, next),
+        writeScopedJsonStore(userId, ACTIVE_MEMBER_SCOPE, created.id),
+        upsertMemberToSupabase(userId, created),
+      ]);
+    }
     return created;
+  }
+
+  async function confirmEmergencyDetails(memberId: string) {
+    if (!userId) return;
+    const verifiedAt = new Date().toISOString();
+    let confirmedMember: FamilyMember | undefined;
+
+    const next = members.map((m) => {
+      if (m.id !== memberId) return m;
+      confirmedMember = {
+        ...m,
+        isEmergencyVerified: true,
+        emergencyVerifiedAt: verifiedAt,
+      };
+      return confirmedMember;
+    });
+
+    setMembers(next);
+    const writes: Promise<void>[] = [
+      writeScopedJsonStore(userId, FAMILY_MEMBERS_SCOPE, next),
+    ];
+
+    if (confirmedMember) {
+      const contactLine = [
+        confirmedMember.emergencyContactName,
+        confirmedMember.emergencyPhone,
+      ]
+        .filter(Boolean)
+        .join(' • ');
+
+      writes.push(
+        upsertMemberToSupabase(userId, confirmedMember),
+        writeScopedJsonStore<OfflineEmergencySosSnapshot>(
+          userId,
+          EMERGENCY_CARD_SCOPE,
+          {
+            fullName: confirmedMember.fullName || confirmedMember.label,
+            age: confirmedMember.age > 0 ? confirmedMember.age : null,
+            bloodGroup: confirmedMember.bloodGroup || '',
+            allergies:
+              memberId === 'self' ? authProfile?.allergies ?? [] : [],
+            chronicConditions: confirmedMember.chronicConditions ?? [],
+            emergencyContact: contactLine,
+            isEmergencyVerified: true,
+            emergencyVerifiedAt: verifiedAt,
+            cachedAt: verifiedAt,
+          },
+          memberId
+        )
+      );
+    }
+
+    await Promise.all(writes);
+  }
+
+  async function updateMemberConsent(
+    memberId: string,
+    patch: { consentGranted?: boolean; sharedWithDoctors?: boolean }
+  ) {
+    if (!userId) return;
+    let updatedMember: FamilyMember | undefined;
+
+    const next = members.map((m) => {
+      if (m.id !== memberId) return m;
+      const nextConsent =
+        patch.consentGranted !== undefined
+          ? patch.consentGranted
+          : m.consentGranted;
+      const nextConsentAt =
+        patch.consentGranted !== undefined
+          ? patch.consentGranted
+            ? m.consentGrantedAt || new Date().toISOString()
+            : null
+          : m.consentGrantedAt;
+      const nextShared = nextConsent
+        ? patch.sharedWithDoctors !== undefined
+          ? patch.sharedWithDoctors
+          : m.sharedWithDoctors
+        : false;
+
+      updatedMember = {
+        ...m,
+        consentGranted: nextConsent,
+        consentGrantedAt: nextConsentAt,
+        sharedWithDoctors: nextShared,
+      };
+      return updatedMember;
+    });
+
+    setMembers(next);
+    const writes: Promise<void>[] = [
+      writeScopedJsonStore(userId, FAMILY_MEMBERS_SCOPE, next),
+    ];
+    if (updatedMember) {
+      writes.push(upsertMemberToSupabase(userId, updatedMember));
+      if (memberId === 'self' && isSupabaseConfigured) {
+        writes.push(
+          Promise.resolve(
+            supabase
+              .from('profiles')
+              .update({
+                consent_granted: updatedMember.consentGranted,
+                consent_granted_at: updatedMember.consentGrantedAt,
+                shared_with_doctors: updatedMember.sharedWithDoctors,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', userId)
+          ).then(() => undefined)
+        );
+      }
+    }
+    await Promise.all(writes);
   }
 
   async function toggleSeniorMode() {
     const next = !seniorMode;
     setSeniorMode(next);
-    await writeJsonStore(SENIOR_MODE_KEY, next);
+    if (userId) {
+      await writeScopedJsonStore(userId, SENIOR_MODE_SCOPE, next);
+    }
   }
 
   async function setSpeechLanguage(lang: SpeechLanguage) {
     setSpeechLanguageState(lang);
-    await writeJsonStore(SPEECH_LANG_KEY, lang);
+    if (userId) {
+      await writeScopedJsonStore(userId, SPEECH_LANG_SCOPE, lang);
+    }
   }
 
   const bodyTextClass = seniorMode
@@ -292,6 +536,8 @@ export function FamilyProvider({ children }: { children: React.ReactNode }) {
         activeMemberId: activeMember.id,
         selectMember,
         addMember,
+        confirmEmergencyDetails,
+        updateMemberConsent,
         seniorMode,
         toggleSeniorMode,
         speechLanguage,

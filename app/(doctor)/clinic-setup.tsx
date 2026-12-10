@@ -30,6 +30,7 @@ import {
   THEME_COLORS,
 } from '@/components/carevault-ui';
 import { ClinicMapView } from '@/components/clinic-map-view';
+import { DoctorApprovalGate } from '@/components/doctor-approval-gate';
 import { useAuth } from '@/context/auth-context';
 import {
   type ClinicSetupProfile,
@@ -45,6 +46,7 @@ export default function DoctorClinicSetupScreen() {
   const {
     displayName,
     user,
+    profile,
     doctorApplication,
     isSuperAdmin,
     setAdminPreviewRole,
@@ -247,6 +249,21 @@ export default function DoctorClinicSetupScreen() {
     longitude: longitude ?? FALLBACK_DOCTORS[0].longitude,
     consultationFee: Number(form.consultationFee) || 500,
   };
+
+  const isApprovedDoctor =
+    isSuperAdmin ||
+    ((profile?.role === 'doctor' || profile?.role === 'clinic') &&
+      doctorApplication?.verification_status === 'verified' &&
+      Boolean(doctorApplication?.medical_reg_number?.trim()));
+
+  if (!isApprovedDoctor) {
+    return (
+      <DoctorApprovalGate
+        application={doctorApplication}
+        onRefresh={refreshAuthProfile}
+      />
+    );
+  }
 
   return (
     <ScreenContainer>

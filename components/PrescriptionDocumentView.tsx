@@ -10,6 +10,12 @@ export interface PrescriptionSlipMedicine {
   duration?: string;
 }
 
+export type PrescriptionSlipVerificationStatus =
+  | 'generated'
+  | 'pending_verification'
+  | 'verified'
+  | 'rejected';
+
 export interface PrescriptionSlipData {
   rxCode: string;
   clinicName: string;
@@ -26,6 +32,9 @@ export interface PrescriptionSlipData {
   medicines: PrescriptionSlipMedicine[];
   followUpDays?: number | null;
   advice?: string;
+  verificationStatus?: PrescriptionSlipVerificationStatus;
+  verifiedByDoctorId?: string | null;
+  verificationToken?: string | null;
 }
 
 function SlipQrMatrix({ value }: { value: string }) {
@@ -183,17 +192,27 @@ export const PrescriptionDocumentView = forwardRef<
         </Text>
       </View>
 
-      {/* Verified Footer & QR */}
+      {/* Footer & QR Verification */}
       <View style={styles.footer}>
         <View style={{ flex: 1 }}>
           <Text style={styles.stampTitle}>
-            Digitally Signed via MEDCHOICE Verified Partner Portal
+            {data.verificationStatus === 'verified' && data.verifiedByDoctorId
+              ? 'Digitally Signed via MEDCHOICE Verified Partner Portal'
+              : data.verificationStatus === 'pending_verification'
+                ? 'Pending Verification — Awaiting Backend Doctor Sign-off'
+                : 'Self-Generated Digital Slip (Not Backend Verified)'}
           </Text>
           <Text style={styles.stampSub}>
             Verify Rx ID: {data.rxCode} • Reg: {data.doctorRegNo}
           </Text>
         </View>
-        <SlipQrMatrix value={`${data.rxCode}|${data.doctorRegNo}`} />
+        <SlipQrMatrix
+          value={
+            data.verificationToken
+              ? `${data.rxCode}|${data.verificationToken}`
+              : `${data.rxCode}|${data.doctorRegNo}`
+          }
+        />
       </View>
     </View>
   );

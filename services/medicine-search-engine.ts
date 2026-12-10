@@ -6,10 +6,7 @@ import {
   type Medicine,
   type PrescriptionType,
 } from '@/lib/medicines';
-import {
-  callGeminiWithFallback,
-  extractJsonObject,
-} from './gemini-client';
+import { invokeMedchoiceAi } from './gemini-client';
 
 export type SearchMode = 'medicine' | 'disease';
 
@@ -989,14 +986,47 @@ export interface AnalyzedLabMarker {
   explanation: string;
 }
 
+export interface ExtractedLabValue {
+  testName: string;
+  measuredValue: string;
+  unit: string;
+  referenceRange: string;
+}
+
+export interface OutOfRangeComparison {
+  testName: string;
+  flag: 'Normal' | 'High' | 'Low';
+  comparisonNote: string;
+}
+
+export interface TerminologyGuideEntry {
+  term: string;
+  meaning: string;
+}
+
 export interface LabAnalysisResult {
   overallStatus: 'Normal' | 'Attention Needed';
   summary: string;
+  extractedValues: ExtractedLabValue[];
+  outOfRangeComparisons: OutOfRangeComparison[];
+  terminologyGuide: TerminologyGuideEntry[];
   markers: AnalyzedLabMarker[];
   recommendedSpecialist: string;
   questionsForDoctor: string[];
   disclaimer: string;
   usedGemini: boolean;
+}
+
+function splitValueAndUnit(raw: string): { measuredValue: string; unit: string } {
+  const clean = String(raw || '').trim();
+  const match = clean.match(/^([<>~]?\s*[\d.,-]+)\s*(.*)$/);
+  if (match) {
+    return {
+      measuredValue: match[1].trim() || clean,
+      unit: match[2].trim() || '-',
+    };
+  }
+  return { measuredValue: clean || '-', unit: '-' };
 }
 
 function buildFallbackLabAnalysis(
@@ -1033,6 +1063,35 @@ function buildFallbackLabAnalysis(
       };
     });
 
+    const extractedValues: ExtractedLabValue[] = markers.map((m) => {
+      const parsed = splitValueAndUnit(m.value);
+      return {
+        testName: m.parameter,
+        measuredValue: parsed.measuredValue,
+        unit: parsed.unit,
+        referenceRange: m.normalRange || 'Not printed',
+      };
+    });
+
+    const outOfRangeComparisons: OutOfRangeComparison[] = markers.map((m) => ({
+      testName: m.parameter,
+      flag: m.status,
+      comparisonNote: isHindi
+        ? m.status === 'Normal'
+          ? `मान (${m.value}) प्रयोगशाला की संदर्भ सीमा (${m.normalRange}) के भीतर है।`
+          : `मान (${m.value}) प्रयोगशाला की संदर्भ सीमा (${m.normalRange}) से ${
+              m.status === 'High' ? 'अधिक' : 'कम'
+            } है।`
+        : m.status === 'Normal'
+          ? `Measured value (${m.value}) falls within the printed range (${m.normalRange}).`
+          : `Measured value (${m.value}) is ${m.status.toLowerCase()} compared to the printed range (${m.normalRange}).`,
+    }));
+
+    const terminologyGuide: TerminologyGuideEntry[] = markers.map((m) => ({
+      term: m.parameter,
+      meaning: m.explanation,
+    }));
+
     const hasAttention = markers.some((m) => m.status !== 'Normal');
     const specialist =
       extracted.find((m) => m.status !== 'normal')?.specialist ||
@@ -1042,29 +1101,32 @@ function buildFallbackLabAnalysis(
       overallStatus: hasAttention ? 'Attention Needed' : 'Normal',
       summary: isHindi
         ? hasAttention
-          ? `आपकी "${input.title}" रिपोर्ट में अधिकांश जांचें ठीक हैं, लेकिन 1–2 मान सामान्य सीमा से बाहर हैं जिन पर डॉक्टर की सलाह लेना अच्छा रहेगा।`
-          : `आपकी "${input.title}" रिपोर्ट के प्रमुख मान सामान्य सीमा के भीतर दिखाई दे रहे हैं।`
+          ? `आपकी "${input.title}" रिपोर्ट में निकाले गए मानों में से 1–2 मान छपी हुई संदर्भ सीमा से बाहर हैं। यह कोई निदान नहीं है — कृपया अपने डॉक्टर से समीक्षा कराएं।`
+          : `आपकी "${input.title}" रिपोर्ट के निकाले गए प्रमुख मान छपी हुई संदर्भ सीमा के भीतर हैं। यह केवल शैक्षिक तुलना है, चिकित्सीय निदान नहीं।`
         : hasAttention
-          ? `Most markers in "${input.title}" look stable, while ${
+          ? `Extracted values in "${input.title}" show ${
               markers.filter((m) => m.status !== 'Normal').length
-            } value(s) are outside the standard reference range and worth discussing with a doctor.`
-          : `All highlighted markers in "${input.title}" appear within typical reference ranges.`,
+            } marker(s) outside the printed lab reference range. This is a value comparison only — not a medical diagnosis.`
+          : `All extracted markers in "${input.title}" match the printed lab reference ranges. This summary does not replace a doctor’s clinical review.`,
+      extractedValues,
+      outOfRangeComparisons,
+      terminologyGuide,
       markers,
       recommendedSpecialist: specialist,
       questionsForDoctor: isHindi
         ? [
-            'क्या इन परिणामों के आधार पर जीवनशैली या आहार में कोई बदलाव ज़रूरी है?',
+            'क्या इन आउट-ऑफ-रेंज मानों के लिए किसी अतिरिक्त जांच या जीवनशैली बदलाव की आवश्यकता है?',
             'क्या मुझे अगले 3 महीने में यह जांच दोबारा करानी चाहिए?',
-            'क्या इसके लिए किसी सप्लीमेंट या दवा की आवश्यकता है?',
+            'मेरी वर्तमान दवाओं के साथ इनमें से कौन सा मान सबसे अधिक महत्वपूर्ण है?',
           ]
         : [
             'Do any out-of-range values require follow-up testing or dietary adjustments?',
             'When should I repeat this lab test to track my progress?',
-            'Are any supplements or prescriptions needed alongside my current medicines?',
+            'How do these reference-range flags fit with my symptoms and current medicines?',
           ],
       disclaimer: isHindi
-        ? 'यह AI सारांश केवल जानकारी के लिए है। कृपया अंतिम निदान और उपचार के लिए प्रमाणित डॉक्टर से सलाह लें।'
-        : 'Educational AI insight only — lab reports must be reviewed by a verified doctor for medical advice.',
+        ? 'यह केवल रिपोर्ट के मान, संदर्भ सीमा की तुलना और शब्दों का सरल अर्थ दिखाता है। यह कोई चिकित्सीय निदान या उपचार सलाह नहीं है।'
+        : 'Extracted values, reference-range comparison, and terminology guide only — NOT a medical diagnosis or treatment recommendation.',
       usedGemini: false,
     };
   }
@@ -1072,8 +1134,52 @@ function buildFallbackLabAnalysis(
   return {
     overallStatus: 'Attention Needed',
     summary: isHindi
-      ? 'ऑफ़लाइन डेमो विश्लेषण: हीमोग्लोबिन सामान्य है, जबकि विटामिन D थोड़ा कम है। कृपया डॉक्टर से परामर्श लें।'
-      : 'Demo Report Insight: Blood counts look steady, while Vitamin D is mildly below the standard reference range.',
+      ? 'मानों की तुलना: हीमोग्लोबिन संदर्भ सीमा के भीतर है, जबकि विटामिन D छपी हुई सीमा से कम है। यह केवल मानों का तुलनात्मक सारांश है — कृपया डॉक्टर से समीक्षा कराएं।'
+      : 'Reference Comparison: Hemoglobin falls within the printed range, while Vitamin D is below the printed reference range. This is not a medical diagnosis.',
+    extractedValues: [
+      {
+        testName: 'Hemoglobin',
+        measuredValue: '13.6',
+        unit: 'g/dL',
+        referenceRange: '13.0 – 17.0 g/dL',
+      },
+      {
+        testName: 'Vitamin D (25-OH)',
+        measuredValue: '21',
+        unit: 'ng/mL',
+        referenceRange: '30 – 100 ng/mL',
+      },
+    ],
+    outOfRangeComparisons: [
+      {
+        testName: 'Hemoglobin',
+        flag: 'Normal',
+        comparisonNote: isHindi
+          ? 'मान (13.6 g/dL) संदर्भ सीमा (13.0 – 17.0 g/dL) के भीतर है।'
+          : 'Measured value (13.6 g/dL) is within printed range (13.0 – 17.0 g/dL).',
+      },
+      {
+        testName: 'Vitamin D (25-OH)',
+        flag: 'Low',
+        comparisonNote: isHindi
+          ? 'मान (21 ng/mL) संदर्भ सीमा (30 – 100 ng/mL) से कम है।'
+          : 'Measured value (21 ng/mL) is below printed range (30 – 100 ng/mL).',
+      },
+    ],
+    terminologyGuide: [
+      {
+        term: 'Hemoglobin',
+        meaning: isHindi
+          ? 'लाल रक्त कोशिकाओं में मौजूद वह प्रोटीन जो शरीर में ऑक्सीजन पहुंचाता है।'
+          : 'Measures oxygen-carrying protein in red blood cells.',
+      },
+      {
+        term: 'Vitamin D (25-OH)',
+        meaning: isHindi
+          ? 'हड्डियों, मांसपेशियों और प्रतिरक्षा प्रणाली के स्वास्थ्य से जुड़ा प्रमुख विटामिन स्तर।'
+          : 'Reflects Vitamin D stores needed for bone health, muscle function, and immunity.',
+      },
+    ],
     markers: [
       {
         parameter: 'Hemoglobin',
@@ -1101,12 +1207,12 @@ function buildFallbackLabAnalysis(
           'धूप और आहार से इसे कैसे सुधारा जा सकता है?',
         ]
       : [
-          'Should I take a Vitamin D supplement and for how long?',
+          'Should I discuss Vitamin D intake and follow-up testing at my visit?',
           'How soon should I recheck my levels?',
         ],
     disclaimer: isHindi
-      ? 'यह AI सारांश केवल जानकारी के लिए है। कृपया प्रमाणित डॉक्टर से सलाह लें।'
-      : 'Educational AI insight only — always review lab reports with a verified doctor.',
+      ? 'यह केवल रिपोर्ट के मान, संदर्भ सीमा की तुलना और शब्दों का सरल अर्थ दिखाता है। यह कोई चिकित्सीय निदान या उपचार सलाह नहीं है।'
+      : 'Extracted values, reference-range comparison, and terminology guide only — NOT a medical diagnosis or treatment recommendation.',
     usedGemini: false,
   };
 }
@@ -1121,82 +1227,36 @@ export async function analyzeLabReport(
   },
   language: 'en-IN' | 'hi-IN' = 'en-IN'
 ): Promise<LabAnalysisResult> {
-  const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY?.trim();
   const fallback = buildFallbackLabAnalysis(input, language);
 
-  if (!apiKey) {
-    return fallback;
-  }
-
   try {
-    const langInstruction =
-      language === 'hi-IN'
-        ? 'Write summary, explanation, and questionsForDoctor in clear, simple Hindi (Devanagari script). Keep parameter names recognizable (e.g. Hemoglobin / हीमोग्लोबिन).'
-        : 'Write summary, explanation, and questionsForDoctor in calm, plain, jargon-free English.';
-
-    const contextText = [
-      `Report Title: ${input.title}`,
-      input.summaryText ? `Report Text / Notes: ${input.summaryText}` : '',
+    const recordedContext =
       fallback.markers.length > 0 && !input.imageBase64
-        ? `Recorded Panel Context: ${fallback.markers
+        ? fallback.markers
             .map(
               (m) =>
                 `${m.parameter}: ${m.value} (Normal: ${m.normalRange}, ${m.status})`
             )
-            .join('; ')}`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+            .join('; ')
+        : '';
 
-    const prompt = `You are a careful patient-friendly medical educator inside MEDCHOICE. ${langInstruction}
-Analyze this diagnostic lab report and return STRICT JSON matching:
-{
-  "overallStatus": "Normal" | "Attention Needed",
-  "summary": "2 calm sentences summarizing the report without diagnosing diseases",
-  "markers": [
-    {
-      "parameter": "Test name",
-      "value": "Patient value with unit",
-      "normalRange": "Reference range",
-      "status": "Normal" | "High" | "Low",
-      "explanation": "1 short simple sentence explaining what this test measures"
-    }
-  ],
-  "recommendedSpecialist": "Single medical specialty like General Medicine, Cardiology, Endocrinology, or Gastroenterology",
-  "questionsForDoctor": ["Question 1", "Question 2", "Question 3"]
-}
-
-Lab Report Details:
-${contextText}`;
-
-    const parts: Array<
-      | { text: string }
-      | { inlineData: { mimeType: string; data: string } }
-    > = [{ text: prompt }];
-
-    if (input.imageBase64) {
-      parts.push({
-        inlineData: {
-          mimeType: input.mimeType || 'image/jpeg',
-          data: input.imageBase64,
-        },
-      });
-    }
-
-    const aiRes = await callGeminiWithFallback({
-      parts,
-      useGoogleSearch: false,
-      temperature: 0.2,
-    });
+    const aiRes = await invokeMedchoiceAi<Partial<LabAnalysisResult>>(
+      'analyze_report',
+      {
+        title: input.title,
+        summaryText: input.summaryText ?? '',
+        recordedContext,
+        imageBase64: input.imageBase64 ?? null,
+        mimeType: input.mimeType || 'image/jpeg',
+        language,
+      }
+    );
 
     if (!aiRes.ok) {
       return fallback;
     }
 
-    const parsed = extractJsonObject(
-      aiRes.text
-    ) as Partial<LabAnalysisResult>;
+    const parsed = aiRes.data;
     const markers = Array.isArray(parsed.markers)
       ? parsed.markers
           .filter((m) => m && m.parameter)
@@ -1213,11 +1273,75 @@ ${contextText}`;
           }))
       : fallback.markers;
 
+    const finalMarkers = markers.length > 0 ? markers : fallback.markers;
+
+    const extractedValues: ExtractedLabValue[] =
+      Array.isArray(parsed.extractedValues) && parsed.extractedValues.length > 0
+        ? parsed.extractedValues
+            .filter((item) => item && item.testName)
+            .map((item) => ({
+              testName: String(item.testName),
+              measuredValue: String(item.measuredValue || '-'),
+              unit: String(item.unit || '-'),
+              referenceRange: String(item.referenceRange || 'Not printed'),
+            }))
+        : finalMarkers.map((m) => {
+            const split = splitValueAndUnit(m.value);
+            return {
+              testName: m.parameter,
+              measuredValue: split.measuredValue,
+              unit: split.unit,
+              referenceRange: m.normalRange || 'Not printed',
+            };
+          });
+
+    const outOfRangeComparisons: OutOfRangeComparison[] =
+      Array.isArray(parsed.outOfRangeComparisons) &&
+      parsed.outOfRangeComparisons.length > 0
+        ? parsed.outOfRangeComparisons
+            .filter((item) => item && item.testName)
+            .map((item) => ({
+              testName: String(item.testName),
+              flag: (item.flag === 'High' || item.flag === 'Low'
+                ? item.flag
+                : 'Normal') as 'Normal' | 'High' | 'Low',
+              comparisonNote: String(
+                item.comparisonNote ||
+                  'Compared against printed lab reference range.'
+              ),
+            }))
+        : finalMarkers.map((m) => ({
+            testName: m.parameter,
+            flag: m.status,
+            comparisonNote:
+              m.status === 'Normal'
+                ? `Measured value (${m.value}) is within printed range (${m.normalRange}).`
+                : `Measured value (${m.value}) is ${m.status.toLowerCase()} compared to printed range (${m.normalRange}).`,
+          }));
+
+    const terminologyGuide: TerminologyGuideEntry[] =
+      Array.isArray(parsed.terminologyGuide) && parsed.terminologyGuide.length > 0
+        ? parsed.terminologyGuide
+            .filter((item) => item && item.term)
+            .map((item) => ({
+              term: String(item.term),
+              meaning: String(
+                item.meaning || 'Diagnostic laboratory measurement.'
+              ),
+            }))
+        : finalMarkers.map((m) => ({
+            term: m.parameter,
+            meaning: m.explanation,
+          }));
+
     return {
       overallStatus:
         parsed.overallStatus === 'Normal' ? 'Normal' : 'Attention Needed',
       summary: parsed.summary || fallback.summary,
-      markers: markers.length > 0 ? markers : fallback.markers,
+      extractedValues,
+      outOfRangeComparisons,
+      terminologyGuide,
+      markers: finalMarkers,
       recommendedSpecialist:
         parsed.recommendedSpecialist || fallback.recommendedSpecialist,
       questionsForDoctor:
@@ -1276,50 +1400,20 @@ export async function explainPrescriptionInSimpleLanguage(
     usedGemini: false,
   };
 
-  const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY?.trim();
-  if (!apiKey) return fallback;
-
   try {
-    const langPrompt =
-      language === 'hi-IN'
-        ? 'Write overview, plainMeaning, timingTip, and followUpNote in simple, warm Hindi (Devanagari script).'
-        : 'Write overview, plainMeaning, timingTip, and followUpNote in plain, jargon-free English.';
-
-    const medList = input.medicines
-      .map((m) => `- ${m.name} (${m.dosage})`)
-      .join('\n');
-
-    const prompt = `You are MEDCHOICE's patient medicine educator. ${langPrompt}
-Explain this verified doctor prescription safely without altering the doctor's dosage. Return STRICT JSON:
-{
-  "overview": "1-2 short reassuring sentences summarizing the diagnosis and treatment",
-  "medicinePointers": [
-    {
-      "name": "Medicine name",
-      "plainMeaning": "1 short simple sentence explaining why it is prescribed",
-      "timingTip": "1 short food/timing reminder matching dosage"
-    }
-  ],
-  "followUpNote": "1 short practical care reminder"
-}
-
-Diagnosis: ${input.diagnosis}
-Doctor: ${input.doctorName || 'Doctor'}
-Advice: ${input.advice || 'Follow instructions'}
-Medicines:
-${medList}`;
-
-    const aiRes = await callGeminiWithFallback({
-      parts: [{ text: prompt }],
-      useGoogleSearch: false,
-      temperature: 0.2,
+    const aiRes = await invokeMedchoiceAi<
+      Partial<PrescriptionExplanationResult>
+    >('explain_prescription', {
+      diagnosis: input.diagnosis,
+      doctorName: input.doctorName || 'Doctor',
+      advice: input.advice || 'Follow instructions',
+      medicines: input.medicines,
+      language,
     });
 
     if (!aiRes.ok) return fallback;
 
-    const parsed = extractJsonObject(
-      aiRes.text
-    ) as Partial<PrescriptionExplanationResult>;
+    const parsed = aiRes.data;
     return {
       overview: parsed.overview || fallback.overview,
       medicinePointers:

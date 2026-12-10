@@ -101,7 +101,7 @@ export default function VideoConsultationRoomScreen() {
     patientUserId: null,
     patientName: 'Patient',
     patientAge: null,
-    patientBloodGroup: 'O+',
+    patientBloodGroup: 'Not provided',
     patientAllergies: [],
     videoRoomId: `medchoice-consult-${cleanAppointmentId}`,
     videoCallStatus: 'scheduled',
@@ -148,7 +148,7 @@ export default function VideoConsultationRoomScreen() {
 
           if (apt && active) {
             let pAge: number | null = null;
-            let pBlood = 'O+';
+            let pBlood = 'Not provided';
             let pAllergies: string[] = [];
             let pName = String(apt.patient_name || 'Patient');
 
@@ -163,7 +163,7 @@ export default function VideoConsultationRoomScreen() {
                 pName = patProfile.full_name || pName;
                 pAge =
                   typeof patProfile.age === 'number' ? patProfile.age : null;
-                pBlood = patProfile.blood_group || 'O+';
+                pBlood = patProfile.blood_group || 'Not provided';
                 pAllergies = Array.isArray(patProfile.allergies)
                   ? patProfile.allergies.map(String)
                   : [];
@@ -388,6 +388,14 @@ export default function VideoConsultationRoomScreen() {
         })),
         followUpDays: safeFollowUp,
         advice: `Follow up in ${safeFollowUp} days or earlier if symptoms persist.`,
+        verificationStatus:
+          doctorApplication?.verification_status === 'verified' && user?.id
+            ? 'verified'
+            : 'generated',
+        verifiedByDoctorId:
+          doctorApplication?.verification_status === 'verified' && user?.id
+            ? user.id
+            : null,
       };
 
       await new Promise((resolve) => setTimeout(resolve, 60));
@@ -398,31 +406,67 @@ export default function VideoConsultationRoomScreen() {
         patientId: details.patientUserId || cleanAppointmentId,
       });
 
+      let backendConfirmation:
+        | {
+            status?: 'generated' | 'pending_verification' | 'verified' | 'rejected';
+            verifiedByDoctorId?: string | null;
+            verifiedAt?: string | null;
+            verificationToken?: string | null;
+          }
+        | undefined;
+
       if (isSupabaseConfigured && user?.id) {
-        await supabase.from('prescriptions').insert({
-          rx_code: rxCode,
-          verification_id: rxCode,
-          appointment_id: /^[0-9a-f-]{36}$/i.test(cleanAppointmentId)
-            ? cleanAppointmentId
-            : null,
-          patient_id: details.patientUserId,
-          patient_user_id: details.patientUserId,
-          patient_name: details.patientName,
-          doctor_id: user.id,
-          doctor_user_id: user.id,
-          doctor_application_id: details.doctorApplicationId,
-          doctor_name: details.doctorName,
-          doctor_reg_no: details.doctorRegNo,
-          doctor_registration_number: details.doctorRegNo,
-          clinic_name: details.clinicName,
-          diagnosis: diagnosis.trim(),
-          medicines: formattedItems,
-          items: formattedItems,
-          follow_up_days: safeFollowUp,
-          pdf_url: uploadedFiles.pdfUrl,
-          jpg_url: uploadedFiles.jpgUrl,
-          special_instructions: `Follow up in ${safeFollowUp} days.`,
-        });
+        const { data: insertedRow, error: insertError } = await supabase
+          .from('prescriptions')
+          .insert({
+            rx_code: rxCode,
+            verification_id: rxCode,
+            appointment_id: /^[0-9a-f-]{36}$/i.test(cleanAppointmentId)
+              ? cleanAppointmentId
+              : null,
+            patient_id: details.patientUserId,
+            patient_user_id: details.patientUserId,
+            patient_name: details.patientName,
+            doctor_id: user.id,
+            doctor_user_id: user.id,
+            doctor_application_id: details.doctorApplicationId,
+            doctor_name: details.doctorName,
+            doctor_reg_no: details.doctorRegNo,
+            doctor_registration_number: details.doctorRegNo,
+            clinic_name: details.clinicName,
+            diagnosis: diagnosis.trim(),
+            medicines: formattedItems,
+            items: formattedItems,
+            follow_up_days: safeFollowUp,
+            pdf_url: uploadedFiles.pdfUrl,
+            jpg_url: uploadedFiles.jpgUrl,
+            status: 'verified',
+            special_instructions: `Follow up in ${safeFollowUp} days.`,
+          })
+          .select(
+            'status, verified_by_doctor_id, verified_at, verification_token'
+          )
+          .maybeSingle();
+
+        if (!insertError && insertedRow) {
+          backendConfirmation = {
+            status:
+              insertedRow.status === 'verified' ||
+              insertedRow.status === 'pending_verification' ||
+              insertedRow.status === 'rejected'
+                ? insertedRow.status
+                : 'generated',
+            verifiedByDoctorId: insertedRow.verified_by_doctor_id
+              ? String(insertedRow.verified_by_doctor_id)
+              : null,
+            verifiedAt: insertedRow.verified_at
+              ? String(insertedRow.verified_at)
+              : null,
+            verificationToken: insertedRow.verification_token
+              ? String(insertedRow.verification_token)
+              : null,
+          };
+        }
 
         if (/^[0-9a-f-]{36}$/i.test(cleanAppointmentId)) {
           await supabase
@@ -454,6 +498,7 @@ export default function VideoConsultationRoomScreen() {
         pdfUrl: uploadedFiles.pdfUrl,
         jpgUrl: uploadedFiles.jpgUrl,
         skipRemoteInsert: true,
+        backendConfirmation,
       });
 
       setRxSentCode(rxCode);
@@ -803,6 +848,16 @@ export default function VideoConsultationRoomScreen() {
                             },
                           ]
                         : [],
+                  verificationStatus:
+                    doctorApplication?.verification_status === 'verified' &&
+                    user?.id
+                      ? 'verified'
+                      : 'generated',
+                  verifiedByDoctorId:
+                    doctorApplication?.verification_status === 'verified' &&
+                    user?.id
+                      ? user.id
+                      : null,
                   followUpDays: Number.parseInt(followUpDays, 10) || 5,
                 }}
               />

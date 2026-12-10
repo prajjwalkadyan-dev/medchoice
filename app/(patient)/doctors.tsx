@@ -4,6 +4,7 @@ import {
   Building2,
   CalendarCheck2,
   CheckCircle2,
+  Clock3,
   List,
   Map as MapIcon,
   MapPin,
@@ -11,6 +12,7 @@ import {
   Search,
   SlidersHorizontal,
   Star,
+  Stethoscope,
   UserRound,
   Video,
   X,
@@ -36,6 +38,7 @@ import {
   SurfaceCard,
   THEME_COLORS,
 } from '@/components/carevault-ui';
+import { AppCard, EmptyState, StatusBadge } from '@/components/ui';
 import { ClinicMapView } from '@/components/clinic-map-view';
 import { useAuth } from '@/context/auth-context';
 import { useFamily } from '@/context/family-context';
@@ -78,8 +81,9 @@ export default function PatientDoctorsScreen() {
     null
   );
 
-  // Filter Drawer State
+  // Filter Drawer & Quick Filter Bar State
   const [filterVisible, setFilterVisible] = useState(false);
+  const [specialtyFilter, setSpecialtyFilter] = useState<string>('All');
   const [availabilityFilter, setAvailabilityFilter] = useState<
     'All' | DoctorAvailability
   >('All');
@@ -150,19 +154,39 @@ export default function PatientDoctorsScreen() {
     await loadVerifiedDoctors(false);
   }
 
+  const specialtyOptions = useMemo(() => {
+    const unique = Array.from(
+      new Set(doctors.map((d) => d.specialty.trim()).filter(Boolean))
+    );
+    return ['All', ...unique];
+  }, [doctors]);
+
   const activeFilterCount = useMemo(() => {
     let count = 0;
+    if (specialtyFilter !== 'All') count += 1;
     if (availabilityFilter !== 'All') count += 1;
     if (timeFilter !== 'All') count += 1;
     if (genderFilter !== 'All') count += 1;
     if (distanceFilter !== 'All') count += 1;
     return count;
-  }, [availabilityFilter, timeFilter, genderFilter, distanceFilter]);
+  }, [
+    specialtyFilter,
+    availabilityFilter,
+    timeFilter,
+    genderFilter,
+    distanceFilter,
+  ]);
 
   const filteredDoctors = useMemo(() => {
     const q = searchText.trim().toLowerCase();
 
     return doctors.filter((doc) => {
+      if (
+        specialtyFilter !== 'All' &&
+        doc.specialty.toLowerCase() !== specialtyFilter.toLowerCase()
+      ) {
+        return false;
+      }
       if (
         availabilityFilter !== 'All' &&
         doc.availability !== availabilityFilter
@@ -190,6 +214,7 @@ export default function PatientDoctorsScreen() {
   }, [
     doctors,
     searchText,
+    specialtyFilter,
     availabilityFilter,
     timeFilter,
     genderFilter,
@@ -212,10 +237,12 @@ export default function PatientDoctorsScreen() {
   }
 
   function resetAllFilters() {
+    setSpecialtyFilter('All');
     setAvailabilityFilter('All');
     setTimeFilter('All');
     setGenderFilter('All');
     setDistanceFilter('All');
+    setSearchText('');
   }
 
   function openQuickBookModal(doc: DoctorProfile) {
@@ -414,37 +441,85 @@ export default function PatientDoctorsScreen() {
         </Pressable>
       </View>
 
-      {/* Quick Condition Hints */}
+      {/* Specialty, Distance & Availability Quick Filters */}
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
-        contentContainerClassName="flex-row gap-2 py-0.5"
+        contentContainerStyle={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          paddingVertical: 2,
+          paddingRight: 12,
+        }}
       >
-        {['Fever', 'Acidity', 'Skin Allergy', 'Heart', 'Child Care'].map(
-          (tag) => {
-            const active =
-              searchText.trim().toLowerCase() === tag.toLowerCase();
-            return (
-              <Pressable
-                key={tag}
-                onPress={() => setSearchText(active ? '' : tag)}
-                className={`min-h-[42px] px-3.5 rounded-full border items-center justify-center ${
-                  active
-                    ? 'bg-primary border-primary'
-                    : 'bg-surface border-surface-border'
+        <Pressable
+          onPress={() =>
+            setAvailabilityFilter((prev) => (prev === 'ASAP' ? 'All' : 'ASAP'))
+          }
+          style={{ flexShrink: 0, paddingHorizontal: 14 }}
+          className={`min-h-[42px] rounded-full border items-center justify-center ${
+            availabilityFilter === 'ASAP'
+              ? 'bg-[#0D9488] border-[#0D9488]'
+              : 'bg-surface border-surface-border'
+          }`}
+        >
+          <Text
+            className={`text-sm font-bold ${
+              availabilityFilter === 'ASAP' ? 'text-white' : 'text-[#0F294A]'
+            }`}
+          >
+            Available ASAP
+          </Text>
+        </Pressable>
+
+        <Pressable
+          onPress={() =>
+            setDistanceFilter((prev) =>
+              prev === 5 ? 15 : prev === 15 ? 'All' : 5
+            )
+          }
+          style={{ flexShrink: 0, paddingHorizontal: 14 }}
+          className={`min-h-[42px] rounded-full border items-center justify-center ${
+            distanceFilter !== 'All'
+              ? 'bg-[#0F294A] border-[#0F294A]'
+              : 'bg-surface border-surface-border'
+          }`}
+        >
+          <Text
+            className={`text-sm font-bold ${
+              distanceFilter !== 'All' ? 'text-white' : 'text-[#0F294A]'
+            }`}
+          >
+            {distanceFilter === 'All'
+              ? 'Distance: Any'
+              : `Within ${distanceFilter} km`}
+          </Text>
+        </Pressable>
+
+        {specialtyOptions.map((spec) => {
+          const active = specialtyFilter === spec;
+          return (
+            <Pressable
+              key={`spec-${spec}`}
+              onPress={() => setSpecialtyFilter(spec)}
+              style={{ flexShrink: 0, paddingHorizontal: 14 }}
+              className={`min-h-[42px] rounded-full border items-center justify-center ${
+                active
+                  ? 'bg-[#0F294A] border-[#0F294A]'
+                  : 'bg-surface border-surface-border'
+              }`}
+            >
+              <Text
+                className={`text-sm font-semibold ${
+                  active ? 'text-white' : 'text-slate-700'
                 }`}
               >
-                <Text
-                  className={`text-base font-medium ${
-                    active ? 'text-white' : 'text-slate-700'
-                  }`}
-                >
-                  {tag}
-                </Text>
-              </Pressable>
-            );
-          }
-        )}
+                {spec === 'All' ? 'All Specialties' : spec}
+              </Text>
+            </Pressable>
+          );
+        })}
       </ScrollView>
 
       {loading ? (
@@ -549,147 +624,165 @@ export default function PatientDoctorsScreen() {
         </View>
       ) : (
         <View className="gap-3">
-          {filteredDoctors.map((doc) => (
-            <SurfaceCard key={doc.id} className="gap-3">
-              {/* Verified Doctor Badge + Name + Degrees */}
-              <View className="flex-row items-start justify-between gap-3">
-                <View className="flex-1 gap-1">
-                  <View className="flex-row items-center flex-wrap gap-2">
-                    <View className="flex-row items-center gap-1.5 bg-primary-soft border border-primary-border px-2.5 py-1 rounded-full">
-                      <BadgeCheck size={16} color={THEME_COLORS.primary} />
-                      <Text className="text-base font-semibold text-primary-dark">
-                        Verified
-                      </Text>
+          {filteredDoctors.map((doc) => {
+            const nextSlotLabel =
+              doc.availability === 'ASAP'
+                ? `Next Slot: Today • ${doc.timeOfDay[0] || 'Morning'} (10:30 AM)`
+                : doc.timeOfDay[0]
+                  ? `Next Slot: ${doc.timeOfDay[0]} • ${doc.timings}`
+                  : doc.timings;
+
+            return (
+              <AppCard key={doc.id} level="primary">
+                {/* Verified Medical Council Registration Badge + Name + Qualification + Fee */}
+                <View className="flex-row items-start justify-between gap-3">
+                  <View className="flex-1 gap-1.5">
+                    <View className="flex-row items-center flex-wrap gap-2">
+                      <StatusBadge
+                        label={
+                          doc.registrationNumber
+                            ? `Reg. ${doc.registrationNumber}`
+                            : 'Verified Medical Reg.'
+                        }
+                        variant="verified"
+                        icon={<BadgeCheck size={14} color="#0B6B5F" />}
+                      />
+                      <StatusBadge
+                        label={doc.availability}
+                        variant={doc.availability === 'ASAP' ? 'otc' : 'pending'}
+                      />
                     </View>
-                    <View className="bg-soft-orange-bg border border-soft-orange-border px-2.5 py-1 rounded-full">
-                      <Text className="text-base font-semibold text-soft-orange-text">
-                        {doc.availability}
-                      </Text>
-                    </View>
-                  </View>
 
-                  <Text className="text-xl font-bold text-royal mt-1">
-                    {doc.name}
-                  </Text>
-                  <Text className={bodyTextClass}>
-                    {doc.degrees} • {doc.specialty}
-                  </Text>
-                </View>
-
-                <View className="items-end">
-                  <Text className="text-base text-slate-500">Fee</Text>
-                  <Text className="text-xl font-bold text-royal">
-                    ₹{doc.consultationFee}
-                  </Text>
-                </View>
-              </View>
-
-              {/* Known For Disease/Condition Pills */}
-              <View className="gap-1.5">
-                <Text className="text-base font-semibold text-slate-700">
-                  Known For
-                </Text>
-                <View className="flex-row flex-wrap gap-2">
-                  {doc.knownFor.map((condition) => (
-                    <View
-                      key={condition}
-                      className="bg-benefit-bg border border-benefit-border px-3 py-1 rounded-full"
-                    >
-                      <Text className="text-base font-medium text-benefit-text">
-                        {condition}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-              </View>
-
-              {/* Clinic Name, Address, City & Rating */}
-              <View className="bg-canvas border border-surface-border rounded-xl p-3 gap-2">
-                <View className="flex-row items-center gap-2">
-                  <Building2 size={18} color={THEME_COLORS.cyan} />
-                  <Text className="flex-1 text-base font-semibold text-slate-800">
-                    {doc.clinicName}
-                  </Text>
-                </View>
-                <View className="flex-row items-start gap-2">
-                  <MapPin size={17} color={THEME_COLORS.primaryDark} />
-                  <Text className="flex-1 text-base text-slate-600 leading-5">
-                    {doc.clinicAddress}
-                    {doc.city &&
-                    !doc.clinicAddress
-                      .toLowerCase()
-                      .includes(doc.city.toLowerCase())
-                      ? `, ${doc.city}`
-                      : ''}
-                  </Text>
-                </View>
-                <View className="flex-row items-center justify-between gap-2">
-                  <View className="flex-row items-center gap-1.5">
-                    <Star size={17} color="#D97706" fill="#F59E0B" />
-                    <Text className="text-base font-semibold text-slate-800">
-                      {doc.rating.toFixed(1)}
+                    <Text className="text-xl font-extrabold text-[#0F294A] mt-0.5">
+                      {doc.name}
                     </Text>
-                    <Text className="text-base text-slate-600">
-                      ({doc.reviewCount} reviews)
+                    <Text className={`${bodyTextClass} font-semibold text-slate-700`}>
+                      {doc.degrees} • {doc.specialty}
                     </Text>
                   </View>
-                  <Text className="text-base text-slate-600">
-                    {doc.city || doc.distanceLabel}
+
+                  <View className="items-end bg-mint border border-primary-border rounded-xl px-3 py-2">
+                    <Text className="text-xs font-bold text-slate-500">Fee</Text>
+                    <Text className="text-lg font-extrabold text-[#0F294A]">
+                      ₹{doc.consultationFee}
+                    </Text>
+                  </View>
+                </View>
+
+                {/* Next Available Slot Highlight */}
+                <View className="bg-[#E9F8F6] border border-[#9EECE2] rounded-xl px-3 py-2 flex-row items-center gap-2">
+                  <Clock3 size={16} color="#0D9488" />
+                  <Text className="text-sm font-bold text-[#0F294A] flex-1">
+                    {nextSlotLabel}
                   </Text>
                 </View>
-              </View>
 
-              <View className="flex-row gap-2">
+                {/* Known For Disease/Condition Pills */}
+                <View className="gap-1.5">
+                  <Text className="text-sm font-bold text-slate-600">
+                    Known For
+                  </Text>
+                  <View className="flex-row flex-wrap gap-1.5">
+                    {doc.knownFor.map((condition) => (
+                      <StatusBadge
+                        key={condition}
+                        label={condition}
+                        variant="neutral"
+                      />
+                    ))}
+                  </View>
+                </View>
+
+                {/* Clinic Name, Address, City & Rating */}
+                <View className="bg-canvas border border-surface-border rounded-xl p-3 gap-2">
+                  <View className="flex-row items-center gap-2">
+                    <Building2 size={18} color="#0D9488" />
+                    <Text className="flex-1 text-base font-semibold text-slate-800">
+                      {doc.clinicName}
+                    </Text>
+                  </View>
+                  <View className="flex-row items-start gap-2">
+                    <MapPin size={17} color="#0F294A" />
+                    <Text className="flex-1 text-base text-slate-600 leading-5">
+                      {doc.clinicAddress}
+                      {doc.city &&
+                      !doc.clinicAddress
+                        .toLowerCase()
+                        .includes(doc.city.toLowerCase())
+                        ? `, ${doc.city}`
+                        : ''}
+                    </Text>
+                  </View>
+                  <View className="flex-row items-center justify-between gap-2">
+                    <View className="flex-row items-center gap-1.5">
+                      <Star size={17} color="#D97706" fill="#F59E0B" />
+                      <Text className="text-base font-semibold text-slate-800">
+                        {doc.rating.toFixed(1)}
+                      </Text>
+                      <Text className="text-base text-slate-600">
+                        ({doc.reviewCount} reviews)
+                      </Text>
+                    </View>
+                    <Text className="text-sm font-semibold text-slate-600">
+                      {doc.city || doc.distanceLabel}
+                    </Text>
+                  </View>
+                </View>
+
+                <View className="flex-row gap-2">
+                  <PrimaryButton
+                    label="Directions"
+                    variant="outline"
+                    icon={<Navigation size={17} color={THEME_COLORS.navy} />}
+                    onPress={() =>
+                      void Linking.openURL(
+                        buildGoogleMapsDirectionsUrl({
+                          googleMapsUrl: doc.googleMapsUrl,
+                          latitude: doc.hasGpsCoordinates ? doc.latitude : null,
+                          longitude: doc.hasGpsCoordinates ? doc.longitude : null,
+                          clinicName: doc.clinicName,
+                          clinicAddress: doc.clinicAddress,
+                          city: doc.city,
+                        })
+                      )
+                    }
+                    className="flex-1"
+                  />
+                  <PrimaryButton
+                    label="Quick Book"
+                    variant="primary"
+                    icon={<Video size={17} color={THEME_COLORS.navy} />}
+                    onPress={() => openQuickBookModal(doc)}
+                    className="flex-1"
+                  />
+                </View>
                 <PrimaryButton
-                  label="Directions"
+                  label="View Profile & Slots"
                   variant="outline"
-                  icon={<Navigation size={17} color={THEME_COLORS.navy} />}
-                  onPress={() =>
-                    void Linking.openURL(
-                      buildGoogleMapsDirectionsUrl({
-                        googleMapsUrl: doc.googleMapsUrl,
-                        latitude: doc.hasGpsCoordinates ? doc.latitude : null,
-                        longitude: doc.hasGpsCoordinates ? doc.longitude : null,
-                        clinicName: doc.clinicName,
-                        clinicAddress: doc.clinicAddress,
-                        city: doc.city,
-                      })
-                    )
-                  }
-                  className="flex-1"
+                  onPress={() => openDoctorProfile(doc.id)}
                 />
-                <PrimaryButton
-                  label="Quick Book"
-                  variant="primary"
-                  icon={<Video size={17} color={THEME_COLORS.navy} />}
-                  onPress={() => openQuickBookModal(doc)}
-                  className="flex-1"
-                />
-              </View>
-              <PrimaryButton
-                label="View Profile & Slots"
-                variant="outline"
-                onPress={() => openDoctorProfile(doc.id)}
-              />
-            </SurfaceCard>
-          ))}
+              </AppCard>
+            );
+          })}
 
           {filteredDoctors.length === 0 ? (
-            <SurfaceCard className="items-center py-8 gap-3">
-              <Text className="text-lg font-bold text-royal">
-                No matching doctors found
-              </Text>
-              <Text className="text-base text-slate-600 text-center leading-6">
-                Try clearing your filters or searching for &ldquo;Fever&rdquo;, &ldquo;Acidity&rdquo;, or &ldquo;Heart&rdquo;.
-              </Text>
-              {activeFilterCount > 0 ? (
-                <PrimaryButton
-                  label="Reset Filters"
-                  variant="outline"
-                  onPress={resetAllFilters}
-                />
-              ) : null}
-            </SurfaceCard>
+            <EmptyState
+              icon={<Stethoscope size={26} color="#0D9488" />}
+              title="No Matching Doctors Found"
+              description="No verified doctors match your active specialty, distance, or availability filters right now."
+              actionLabel={
+                activeFilterCount > 0 || searchText.trim().length > 0
+                  ? 'Reset All Filters'
+                  : 'Refresh Directory'
+              }
+              onActionPress={() => {
+                if (activeFilterCount > 0 || searchText.trim().length > 0) {
+                  resetAllFilters();
+                } else {
+                  void handleRefresh();
+                }
+              }}
+            />
           ) : null}
         </View>
       )}
@@ -713,6 +806,35 @@ export default function PatientDoctorsScreen() {
           </View>
 
           <ScrollView contentContainerClassName="p-4 gap-4">
+            {/* Specialty */}
+            <SurfaceCard className="gap-2.5">
+              <Text className="text-lg font-bold text-royal">Specialty</Text>
+              <View className="flex-row flex-wrap gap-2">
+                {specialtyOptions.map((option) => {
+                  const active = specialtyFilter === option;
+                  return (
+                    <Pressable
+                      key={`modal-spec-${option}`}
+                      onPress={() => setSpecialtyFilter(option)}
+                      className={`min-h-[46px] px-4 rounded-full border items-center justify-center ${
+                        active
+                          ? 'bg-primary border-primary'
+                          : 'bg-canvas border-surface-border'
+                      }`}
+                    >
+                      <Text
+                        className={`text-base font-semibold ${
+                          active ? 'text-white' : 'text-royal'
+                        }`}
+                      >
+                        {option}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </SurfaceCard>
+
             {/* Availability */}
             <SurfaceCard className="gap-2.5">
               <Text className="text-lg font-bold text-royal">Availability</Text>

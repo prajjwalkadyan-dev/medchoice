@@ -4,8 +4,10 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import {
   Activity,
   AlarmClock,
+  AlertTriangle,
   Calendar,
   Camera,
+  Clock3,
   Download,
   FileCheck2,
   FileText,
@@ -17,16 +19,18 @@ import {
   Lock,
   Pill,
   Plus,
+  QrCode,
   ScanLine,
   Search,
   Share2,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react-native';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   Image,
@@ -46,6 +50,13 @@ import {
   SurfaceCard,
   THEME_COLORS,
 } from '@/components/carevault-ui';
+import {
+  AppCard,
+  EmptyState,
+  SectionHeader,
+  StatusBadge,
+  WarningBanner,
+} from '@/components/ui';
 import { FamilySwitcherPill } from '@/components/family-switcher';
 import {
   AddHistoryModal,
@@ -59,6 +70,7 @@ import { useAuth } from '@/context/auth-context';
 import { useFamily } from '@/context/family-context';
 import {
   addMedicalHistoryEntry,
+  type BackendPrescriptionQrCheck,
   type BookedDoctorAccess,
   deleteHealthDocument,
   EMPTY_PATIENT_VITALS,
@@ -69,11 +81,16 @@ import {
   type HealthDocument,
   inferDocumentFolder,
   inferDocumentSpecialty,
+  isDocumentVerifiedDoctorRx,
   loadBookedDoctorAccess,
+  loadLockerPinDetails,
   loadOrCreateLockerPin,
   loadPatientVitals,
   type MedicalHistoryEntry,
   type PatientVitals,
+  recordSupabaseAuditLog,
+  resolveSignedStorageUrl,
+  revokeDoctorPinAndConsent,
   saveBookedDoctorAccess,
   saveLockerPin,
   savePatientVitals,
@@ -81,10 +98,12 @@ import {
   uploadHealthDocument,
   VAULT_FOLDERS,
   VAULT_SPECIALTIES,
+  verifyPrescriptionByQrCode,
   type VaultFolder,
   type VaultSpecialty,
-  type VerificationSource,
 } from '@/lib/health-locker';
+import { extractLabMarkersForDocument } from '@/lib/lab-explainer';
+import { PRESCRIPTION_FILES_BUCKET } from '@/lib/supabase';
 import {
   appendConsentAuditLog,
   type ConsentAuditEntry,
@@ -96,37 +115,80 @@ import {
 } from '../../services/prescription-generator';
 import { isSupabaseConfigured, supabase } from '../../services/supabase';
 
-function VerificationBadge({ source }: { source: VerificationSource }) {
-  if (source === 'diagnostic_lab') {
+function VerificationBadge({
+  doc,
+  patientLabel = 'Patient',
+}: {
+  doc: HealthDocument;
+  patientLabel?: string;
+}) {
+  if (doc.category === 'Prescriptions') {
+    if (isDocumentVerifiedDoctorRx(doc)) {
+      return (
+        <StatusBadge
+          label={`Verified by Dr. ${doc.doctorName || doc.issuerName}`}
+          variant="verified"
+          icon={<FileCheck2 size={14} color={THEME_COLORS.benefitText} />}
+        />
+      );
+    }
+
+    if (doc.prescriptionStatus === 'pending_verification') {
+      return (
+        <StatusBadge
+          label="Pending Doctor Verification"
+          variant="pending"
+          icon={<Clock3 size={14} color={THEME_COLORS.softOrangeText} />}
+        />
+      );
+    }
+
+    if (doc.prescriptionStatus === 'rejected') {
+      return (
+        <StatusBadge
+          label="Verification Rejected"
+          variant="severe"
+          icon={<ShieldAlert size={14} color="#FFFFFF" />}
+        />
+      );
+    }
+
     return (
-      <View className="flex-row items-center self-start gap-1.5 bg-accent-soft border border-accent-border px-3 py-1 rounded-full">
-        <ShieldCheck size={15} color={THEME_COLORS.accent} />
-        <Text className="text-base font-semibold text-accent">
-          Synced from Diagnostic Lab
-        </Text>
-      </View>
+      <StatusBadge
+        label={`Uploaded by Patient (${patientLabel})`}
+        variant="neutral"
+        icon={<Upload size={14} color={THEME_COLORS.textSecondary} />}
+      />
     );
   }
 
-  if (source === 'verified_doctor') {
+  if (doc.sourceType === 'diagnostic_lab') {
     return (
-      <View className="flex-row items-center self-start gap-1.5 bg-primary-soft border border-primary-border px-3 py-1 rounded-full">
-        <FileCheck2 size={15} color={THEME_COLORS.primary} />
-        <Text className="text-base font-semibold text-primary-dark">
-          Verified Doctor Rx
-        </Text>
-      </View>
+      <StatusBadge
+        label={`Verified by ${doc.issuerName || 'Diagnostic Lab'}`}
+        variant="info"
+        icon={<ShieldCheck size={14} color={THEME_COLORS.navy} />}
+      />
     );
   }
 
   return (
-    <View className="flex-row items-center self-start gap-1.5 bg-slate-100 border border-slate-200 px-3 py-1 rounded-full">
-      <Upload size={15} color={THEME_COLORS.textSecondary} />
-      <Text className="text-base font-semibold text-slate-700">
-        Uploaded by You
-      </Text>
-    </View>
+    <StatusBadge
+      label={`Uploaded by Patient (${patientLabel})`}
+      variant="neutral"
+      icon={<Upload size={14} color={THEME_COLORS.textSecondary} />}
+    />
   );
+}
+
+function formatPinCountdown(expiresAt: string | null, nowMs: number): string {
+  if (!expiresAt) return 'Temporary session (2h)';
+  const diffMs = new Date(expiresAt).getTime() - nowMs;
+  if (diffMs <= 0) return 'Expired — refresh or revoke';
+  const totalMins = Math.ceil(diffMs / 60000);
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return hrs > 0 ? `Expires in ${hrs}h ${mins}m` : `Expires in ${mins}m`;
 }
 
 function getFolderIcon(folder: VaultFolder) {
@@ -144,13 +206,47 @@ function getFolderIcon(folder: VaultFolder) {
   }
 }
 
+function SignedRxThumb({ pathOrUrl }: { pathOrUrl: string }) {
+  const [uri, setUri] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void resolveSignedStorageUrl(pathOrUrl, {
+      bucket: PRESCRIPTION_FILES_BUCKET,
+      logView: false,
+    }).then((resolved) => {
+      if (active) setUri(resolved);
+    });
+    return () => {
+      active = false;
+    };
+  }, [pathOrUrl]);
+
+  if (!uri) {
+    return (
+      <View className="w-full h-40 bg-slate-100 items-center justify-center">
+        <Text className="text-sm font-medium text-slate-500">
+          Loading private prescription preview...
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <Image source={{ uri }} resizeMode="cover" className="w-full h-40" />
+  );
+}
+
 export default function PatientLockerScreen() {
   const router = useRouter();
   const { session } = useAuth();
-  const { activeMember, activeMemberId, bodyTextClass } = useFamily();
+  const { activeMember, activeMemberId, updateMemberConsent, bodyTextClass } =
+    useFamily();
   const patientId = session?.user?.id ?? null;
 
-  const [activeTab, setActiveTab] = useState<'timeline' | 'vault'>('vault');
+  const [activeTab, setActiveTab] = useState<'vault' | 'timeline' | 'compare'>(
+    'vault'
+  );
   const [historyItems, setHistoryItems] = useState<MedicalHistoryEntry[]>([]);
   const [documents, setDocuments] = useState<HealthDocument[]>([]);
   const [vitals, setVitals] = useState<PatientVitals>(EMPTY_PATIENT_VITALS);
@@ -164,8 +260,12 @@ export default function PatientLockerScreen() {
   const [recordSearch, setRecordSearch] = useState('');
   const [auditLogs, setAuditLogs] = useState<ConsentAuditEntry[]>([]);
   const [bookedDoctors, setBookedDoctors] = useState<BookedDoctorAccess[]>([]);
+  const [compareDocAId, setCompareDocAId] = useState<string | null>(null);
+  const [compareDocBId, setCompareDocBId] = useState<string | null>(null);
 
-  const [accessPin, setAccessPin] = useState(() => generateOneTimePin());
+  const [accessPin, setAccessPin] = useState('');
+  const [pinExpiresAt, setPinExpiresAt] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [shareModalVisible, setShareModalVisible] = useState(false);
   const [addHistoryVisible, setAddHistoryVisible] = useState(false);
   const [uploadVisible, setUploadVisible] = useState(false);
@@ -178,18 +278,57 @@ export default function PatientLockerScreen() {
     null
   );
   const [reminderMedName, setReminderMedName] = useState<string | null>(null);
+  const [qrCheckVisible, setQrCheckVisible] = useState(false);
+  const [qrInput, setQrInput] = useState('');
+  const [qrChecking, setQrChecking] = useState(false);
+  const [qrResult, setQrResult] = useState<BackendPrescriptionQrCheck | null>(
+    null
+  );
+
+  async function handleRunQrBackendCheck(rawCode?: string) {
+    const code = (rawCode ?? qrInput).trim();
+    if (!code) {
+      Alert.alert(
+        'Enter Prescription Code',
+        'Type or paste an Rx Code (e.g., MC-RX-2026-1234) or QR Verification Token.'
+      );
+      return;
+    }
+    setQrChecking(true);
+    const res = await verifyPrescriptionByQrCode(code);
+    setQrResult(res);
+    setQrChecking(false);
+  }
+
+  useEffect(() => {
+    if (!accessPin) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, [accessPin]);
 
   useFocusEffect(
     useCallback(() => {
       let active = true;
 
       async function bootstrapLocker() {
-        const [history, docs, doctors, pin, loadedVitals, logs] =
+        if (!patientId) {
+          if (!active) return;
+          setHistoryItems([]);
+          setDocuments([]);
+          setBookedDoctors([]);
+          setAccessPin('');
+          setPinExpiresAt(null);
+          setVitals(EMPTY_PATIENT_VITALS);
+          setAuditLogs([]);
+          return;
+        }
+
+        const [history, docs, doctors, pinMeta, loadedVitals, logs] =
           await Promise.all([
             fetchMedicalHistory(patientId, activeMemberId),
             fetchHealthDocuments(patientId, activeMemberId),
             loadBookedDoctorAccess(patientId),
-            loadOrCreateLockerPin(activeMemberId),
+            loadLockerPinDetails(activeMemberId, patientId),
             loadPatientVitals(activeMemberId, patientId),
             loadConsentAuditLogs(patientId),
           ]);
@@ -198,7 +337,8 @@ export default function PatientLockerScreen() {
         setHistoryItems(history);
         setDocuments(docs);
         setBookedDoctors(doctors);
-        setAccessPin(pin);
+        setAccessPin(pinMeta.pin);
+        setPinExpiresAt(pinMeta.expiresAt);
         setVitals(loadedVitals);
         setAuditLogs(logs);
       }
@@ -277,6 +417,139 @@ export default function PatientLockerScreen() {
         item.medicinesUsed.some((m) => m.name.toLowerCase().includes(q))
     );
   }, [historyItems, recordSearch]);
+
+  const longitudinalTimeline = useMemo(() => {
+    type TimelineRow = {
+      id: string;
+      date: string;
+      kind: 'history' | 'report' | 'prescription' | 'vitals';
+      title: string;
+      subtitle: string;
+      badgeLabel: string;
+      badgeVariant: 'verified' | 'pending' | 'info' | 'neutral';
+      medicines?: { name: string; medicineId?: string }[];
+      notes: string;
+      doc?: HealthDocument;
+    };
+
+    const q = recordSearch.trim().toLowerCase();
+    const rows: TimelineRow[] = [];
+
+    const hasAnyVitals =
+      vitals.bloodPressure !== '--' ||
+      vitals.heartRate !== '--' ||
+      vitals.bloodSugar !== '--' ||
+      vitals.spo2 !== '--';
+
+    if (hasAnyVitals) {
+      rows.push({
+        id: 'timeline-vitals',
+        date: vitals.recordedAt || new Date().toISOString().split('T')[0],
+        kind: 'vitals',
+        title: 'Recorded Vitals Snapshot',
+        subtitle: `Recorded ${vitals.recordedAt}`,
+        badgeLabel: `Patient Vitals (${activeMember.label})`,
+        badgeVariant: 'info',
+        notes: `BP: ${vitals.bloodPressure} • HR: ${vitals.heartRate} • Sugar: ${vitals.bloodSugar} • SpO2: ${vitals.spo2}`,
+      });
+    }
+
+    for (const h of filteredHistory) {
+      rows.push({
+        id: `hist-${h.id}`,
+        date: h.diagnosedDate,
+        kind: 'history',
+        title: h.conditionName,
+        subtitle: formatReadableDate(h.diagnosedDate),
+        badgeLabel: 'Illness & Treatment Record',
+        badgeVariant: 'neutral',
+        medicines: h.medicinesUsed,
+        notes: h.doctorNotes,
+      });
+    }
+
+    for (const doc of documents) {
+      if (
+        q &&
+        !doc.title.toLowerCase().includes(q) &&
+        !doc.issuerName.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      const isRx = doc.category === 'Prescriptions';
+      const verifiedRx = isRx && isDocumentVerifiedDoctorRx(doc);
+      rows.push({
+        id: `doc-${doc.id}`,
+        date: doc.documentDate,
+        kind: isRx ? 'prescription' : 'report',
+        title: doc.title,
+        subtitle: `${doc.issuerName} • ${formatReadableDate(doc.documentDate)}`,
+        badgeLabel: verifiedRx
+          ? `Verified by Dr. ${doc.doctorName || doc.issuerName}`
+          : doc.sourceType === 'diagnostic_lab'
+            ? `Synced from ${doc.issuerName || 'Lab'}`
+            : `Uploaded by Patient (${activeMember.label})`,
+        badgeVariant: verifiedRx
+          ? 'verified'
+          : doc.sourceType === 'diagnostic_lab'
+            ? 'info'
+            : 'neutral',
+        medicines: doc.prescribedItems?.map((p) => ({ name: p.name })),
+        notes: doc.summaryText || `${doc.category} stored in private Health Locker.`,
+        doc,
+      });
+    }
+
+    return rows.sort((a, b) => b.date.localeCompare(a.date));
+  }, [
+    vitals,
+    filteredHistory,
+    documents,
+    recordSearch,
+    activeMember.label,
+  ]);
+
+  const comparableLabReports = useMemo(() => {
+    return documents
+      .filter(
+        (d) =>
+          d.category === 'Lab Reports' ||
+          inferDocumentFolder(d) === 'Blood Tests' ||
+          inferDocumentFolder(d) === 'Diagnostic Reports'
+      )
+      .sort((a, b) => b.documentDate.localeCompare(a.documentDate));
+  }, [documents]);
+
+  const labCompareResult = useMemo(() => {
+    if (comparableLabReports.length < 2) return null;
+    const docNew =
+      comparableLabReports.find((d) => d.id === compareDocAId) ??
+      comparableLabReports[0];
+    const docOld =
+      comparableLabReports.find(
+        (d) => d.id === compareDocBId && d.id !== docNew.id
+      ) ??
+      comparableLabReports.find((d) => d.id !== docNew.id) ??
+      comparableLabReports[1];
+
+    const markersNew = extractLabMarkersForDocument(docNew);
+    const markersOld = extractLabMarkersForDocument(docOld);
+
+    const rows = markersNew.map((mNew) => {
+      const matchOld = markersOld.find(
+        (m) => m.testName.toLowerCase() === mNew.testName.toLowerCase()
+      );
+      return {
+        testName: mNew.testName,
+        newVal: mNew.recordedValue,
+        oldVal: matchOld ? matchOld.recordedValue : 'Not in report',
+        referenceRange: mNew.referenceRange,
+        status: mNew.status,
+      };
+    });
+
+    return { docNew, docOld, rows };
+  }, [comparableLabReports, compareDocAId, compareDocBId]);
 
   function openVitalsEditor() {
     setVitalsDraft({
@@ -535,16 +808,105 @@ export default function PatientLockerScreen() {
         </View>
 
         <Pressable
-          onPress={() => setShareModalVisible(true)}
+          onPress={() => {
+            const openShareModal = () => {
+              const effectivePin = accessPin || generateOneTimePin();
+              if (!accessPin) setAccessPin(effectivePin);
+              setShareModalVisible(true);
+              void saveLockerPin(effectivePin, activeMemberId, patientId).then(
+                (exp) => {
+                  if (exp) setPinExpiresAt(exp);
+                }
+              );
+              void recordSupabaseAuditLog({
+                userId: patientId,
+                recordId: 'doctor-pin',
+                action: 'doctor_pin_share',
+                actorId: patientId,
+                metadata: { pinMasked: `****${effectivePin.slice(-2)}` },
+              });
+              void appendConsentAuditLog(
+                {
+                  actor: activeMember.fullName || activeMember.label,
+                  action: 'Opened 6-digit Doctor Access PIN',
+                  expiryLabel: 'Temporary visit PIN active (2 hrs)',
+                },
+                patientId
+              ).then(setAuditLogs);
+            };
+
+            if (
+              !activeMember.consentGranted ||
+              !activeMember.sharedWithDoctors
+            ) {
+              Alert.alert(
+                'Enable Doctor PIN Sharing?',
+                `Doctor PIN sharing is currently OFF for ${activeMember.label}. Confirm consent to share ${activeMember.label}'s records via a 6-digit PIN.`,
+                [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Enable & Share PIN',
+                    onPress: () => {
+                      void updateMemberConsent(activeMember.id, {
+                        consentGranted: true,
+                        sharedWithDoctors: true,
+                      }).then(openShareModal);
+                    },
+                  },
+                ]
+              );
+              return;
+            }
+
+            openShareModal();
+          }}
           accessibilityRole="button"
           accessibilityLabel="Share 6-Digit Doctor PIN"
           className="min-h-[48px] bg-primary rounded-xl px-4 flex-row items-center justify-center gap-2 active:bg-primary-dark"
         >
           <KeyRound size={18} color="#FFFFFF" />
           <Text className="text-base font-semibold text-white">
-            Share 6-Digit Doctor PIN
+            {accessPin ? 'Manage Active Doctor PIN' : 'Share 6-Digit Doctor PIN'}
           </Text>
         </Pressable>
+
+        {accessPin ? (
+          <View className="bg-white/10 border border-white/20 rounded-xl p-3 flex-row items-center justify-between gap-2">
+            <View className="flex-1 gap-0.5">
+              <Text className="text-sm font-bold text-white">
+                Active PIN: {accessPin} • {formatPinCountdown(pinExpiresAt, nowMs)}
+              </Text>
+              <Text className="text-xs text-slate-200">
+                Single-doctor clinic access • Expires automatically
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => {
+                setAccessPin('');
+                setPinExpiresAt(null);
+                void revokeDoctorPinAndConsent(patientId, activeMemberId).then(
+                  () => {
+                    void appendConsentAuditLog(
+                      {
+                        actor: activeMember.fullName || activeMember.label,
+                        action: 'Revoked Doctor PIN from Vault Banner',
+                        expiryLabel: 'Revoked immediately',
+                      },
+                      patientId
+                    ).then(setAuditLogs);
+                  }
+                );
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Revoke active Doctor PIN immediately"
+              className="min-h-[38px] px-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] items-center justify-center"
+            >
+              <Text className="text-xs font-extrabold text-[#991B1B]">
+                Revoke
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
       </View>
 
       {/* 2. Latest Vitals & Examination Summary 3x2 Card + Upload CTA */}
@@ -562,6 +924,15 @@ export default function PatientLockerScreen() {
           variant="accent"
           icon={<Sparkles size={20} color="#FFFFFF" />}
           onPress={() => setAnalyzePickerVisible(true)}
+        />
+        <PrimaryButton
+          label="Verify Prescription QR / ID"
+          variant="outline"
+          icon={<QrCode size={20} color={THEME_COLORS.navy} />}
+          onPress={() => {
+            setQrResult(null);
+            setQrCheckVisible(true);
+          }}
         />
       </View>
 
@@ -585,27 +956,27 @@ export default function PatientLockerScreen() {
         ) : null}
       </View>
 
-      {/* 3. Segmented Pill Switcher */}
-      <View className="bg-surface border border-surface-border rounded-2xl p-1.5 flex-row gap-1.5">
+      {/* 3. Segmented Pill Switcher (Vault / Chronological Timeline / Lab Compare) */}
+      <View className="bg-surface border border-surface-border rounded-2xl p-1.5 flex-row gap-1">
         <Pressable
           onPress={() => setActiveTab('vault')}
           accessibilityRole="tab"
           accessibilityState={{ selected: activeTab === 'vault' }}
-          className={`flex-1 min-h-[50px] rounded-xl px-2.5 flex-row items-center justify-center gap-1.5 ${
+          className={`flex-1 min-h-[48px] rounded-xl px-2 flex-row items-center justify-center gap-1.5 ${
             activeTab === 'vault' ? 'bg-royal' : 'bg-transparent'
           }`}
         >
           <Folder
-            size={18}
+            size={16}
             color={activeTab === 'vault' ? '#FFFFFF' : THEME_COLORS.royal}
           />
           <Text
-            numberOfLines={2}
-            className={`text-base font-semibold text-center ${
+            numberOfLines={1}
+            className={`text-sm font-bold text-center ${
               activeTab === 'vault' ? 'text-white' : 'text-royal'
             }`}
           >
-            Reports Vault
+            Vault
           </Text>
         </Pressable>
 
@@ -613,21 +984,43 @@ export default function PatientLockerScreen() {
           onPress={() => setActiveTab('timeline')}
           accessibilityRole="tab"
           accessibilityState={{ selected: activeTab === 'timeline' }}
-          className={`flex-1 min-h-[50px] rounded-xl px-2.5 flex-row items-center justify-center gap-1.5 ${
+          className={`flex-1 min-h-[48px] rounded-xl px-2 flex-row items-center justify-center gap-1.5 ${
             activeTab === 'timeline' ? 'bg-royal' : 'bg-transparent'
           }`}
         >
           <History
-            size={18}
+            size={16}
             color={activeTab === 'timeline' ? '#FFFFFF' : THEME_COLORS.royal}
           />
           <Text
-            numberOfLines={2}
-            className={`text-base font-semibold text-center ${
+            numberOfLines={1}
+            className={`text-sm font-bold text-center ${
               activeTab === 'timeline' ? 'text-white' : 'text-royal'
             }`}
           >
-            Illness &amp; Medicine History
+            Timeline
+          </Text>
+        </Pressable>
+
+        <Pressable
+          onPress={() => setActiveTab('compare')}
+          accessibilityRole="tab"
+          accessibilityState={{ selected: activeTab === 'compare' }}
+          className={`flex-1 min-h-[48px] rounded-xl px-2 flex-row items-center justify-center gap-1.5 ${
+            activeTab === 'compare' ? 'bg-royal' : 'bg-transparent'
+          }`}
+        >
+          <Activity
+            size={16}
+            color={activeTab === 'compare' ? '#FFFFFF' : THEME_COLORS.royal}
+          />
+          <Text
+            numberOfLines={1}
+            className={`text-sm font-bold text-center ${
+              activeTab === 'compare' ? 'text-white' : 'text-royal'
+            }`}
+          >
+            Lab Compare
           </Text>
         </Pressable>
       </View>
@@ -638,7 +1031,7 @@ export default function PatientLockerScreen() {
             <SurfaceCard className="bg-benefit-bg border-benefit-border flex-row items-center justify-between gap-2">
               <View className="flex-1">
                 <Text className="text-base font-bold text-benefit-text">
-                  New QR-Verified Prescription Delivered!
+                  New Digital Prescription Delivered!
                 </Text>
                 <Text className="text-base text-benefit-text">
                   Tap your newest prescription below to view or get an AI explanation.
@@ -767,7 +1160,10 @@ export default function PatientLockerScreen() {
               </View>
 
               <View className="flex-row items-center justify-between gap-2 flex-wrap">
-                <VerificationBadge source={doc.sourceType} />
+                <VerificationBadge
+                  doc={doc}
+                  patientLabel={activeMember.label}
+                />
                 <View className="flex-row items-center gap-3">
                   <Text className="text-base font-semibold text-accent">
                     Tap to View
@@ -795,11 +1191,7 @@ export default function PatientLockerScreen() {
                       }}
                       className="rounded-xl overflow-hidden border border-slate-200 bg-slate-50"
                     >
-                      <Image
-                        source={{ uri: doc.jpgUrl }}
-                        resizeMode="cover"
-                        className="w-full h-40"
-                      />
+                      <SignedRxThumb pathOrUrl={doc.jpgUrl} />
                       <View className="px-3 py-1.5 bg-mint border-t border-primary-border flex-row items-center justify-between">
                         <Text className="text-sm font-bold text-navy">
                           Rx Preview • Tap to Zoom
@@ -842,8 +1234,11 @@ export default function PatientLockerScreen() {
                         const fallbackSlip: PrescriptionSlipData = {
                           rxCode,
                           clinicName: doc.issuerName || 'MEDCHOICE Clinic',
-                          doctorName: doc.doctorName || doc.issuerName || 'Verified Doctor',
-                          doctorRegNo: doc.doctorRegNumber || 'NMC Verified',
+                          doctorName:
+                            doc.doctorName ||
+                            doc.issuerName ||
+                            'Doctor Not Listed',
+                          doctorRegNo: doc.doctorRegNumber || 'Unverified',
                           patientName: activeMember?.fullName || 'Patient',
                           patientAge: activeMember?.age ? Number(activeMember.age) || null : null,
                           patientBloodGroup: activeMember?.bloodGroup,
@@ -854,11 +1249,19 @@ export default function PatientLockerScreen() {
                             dosage: item.dosage,
                           })),
                           advice: doc.adviceText,
+                          verificationStatus:
+                            doc.prescriptionStatus ?? 'generated',
+                          verifiedByDoctorId: doc.verifiedByDoctorId ?? null,
+                          verificationToken: doc.verificationToken ?? null,
                         };
                         void downloadOrSharePrescriptionFile({
                           url: doc.pdfUrl,
                           fileName: `${rxCode}.pdf`,
                           mimeType: 'application/pdf',
+                          bucket: PRESCRIPTION_FILES_BUCKET,
+                          recordId: doc.id,
+                          patientId,
+                          actorId: patientId,
                           fallbackHtmlData: fallbackSlip,
                         }).catch(() =>
                           Alert.alert('Unable to open PDF', 'Please try again.')
@@ -886,6 +1289,10 @@ export default function PatientLockerScreen() {
                           url: doc.jpgUrl,
                           fileName: `${rxCode}.jpg`,
                           mimeType: 'image/jpeg',
+                          bucket: PRESCRIPTION_FILES_BUCKET,
+                          recordId: doc.id,
+                          patientId,
+                          actorId: patientId,
                         }).catch(() =>
                           Alert.alert('Unable to share JPG', 'Please try again.')
                         );
@@ -931,82 +1338,260 @@ export default function PatientLockerScreen() {
           ))}
 
           {filteredDocuments.length === 0 ? (
-            <SurfaceCard className="items-center py-6 gap-2">
-              <Text className="text-lg font-bold text-royal">
-                No documents in this filter
-              </Text>
-              <Text className="text-base text-slate-600 text-center">
-                Tap &ldquo;Show All&rdquo; or switch specialty filter above.
-              </Text>
-            </SurfaceCard>
+            <EmptyState
+              icon={<Folder size={26} color="#0D9488" />}
+              title="No Documents Match Filter"
+              description="Upload a lab report or prescription, or clear your folder and specialty filters to view all saved records."
+              actionLabel={
+                selectedFolder !== 'All' || selectedSpecialty !== 'All'
+                  ? 'Reset Vault Filters'
+                  : 'Upload Document'
+              }
+              onActionPress={() => {
+                if (selectedFolder !== 'All' || selectedSpecialty !== 'All') {
+                  setSelectedFolder('All');
+                  setSelectedSpecialty('All');
+                } else {
+                  setUploadVisible(true);
+                }
+              }}
+            />
           ) : null}
         </View>
-      ) : (
-        /* Chronological Illness & Medicine History Timeline */
+      ) : activeTab === 'timeline' ? (
+        /* Chronological Longitudinal Medical Timeline (Reports + Vitals + Prescriptions + Illnesses) */
         <View className="gap-3">
+          <SectionHeader
+            title="Chronological Medical Timeline"
+            subtitle="Vitals, uploaded reports, prescriptions & past illnesses sorted newest first"
+          />
+
           <PrimaryButton
-            label="+ Add Past Record"
+            label="+ Add Past Illness Record"
             variant="outline"
             icon={<Plus size={20} color={THEME_COLORS.royal} />}
             onPress={() => setAddHistoryVisible(true)}
           />
 
-          <View className="gap-3">
-            {filteredHistory.map((entry, idx) => (
-              <View key={entry.id} className="flex-row gap-3">
-                <View className="items-center pt-5 w-5">
-                  <View className="w-3.5 h-3.5 rounded-full bg-primary border-2 border-primary-border" />
-                  {idx < filteredHistory.length - 1 ? (
-                    <View className="flex-1 w-[2px] bg-slate-200 mt-1" />
-                  ) : null}
-                </View>
-
-                <SurfaceCard className="flex-1 gap-3">
-                  <View className="flex-row items-start justify-between gap-2">
-                    <Text className="flex-1 text-[18px] font-bold text-royal leading-6">
-                      {entry.conditionName}
-                    </Text>
-                    <View className="flex-row items-center gap-1 bg-canvas border border-surface-border px-2.5 py-1 rounded-full">
-                      <Calendar size={14} color={THEME_COLORS.textSecondary} />
-                      <Text className="text-base font-medium text-slate-700">
-                        {formatReadableDate(entry.diagnosedDate)}
-                      </Text>
-                    </View>
+          {longitudinalTimeline.length === 0 ? (
+            <EmptyState
+              icon={<History size={26} color="#0D9488" />}
+              title="Your Timeline Is Empty"
+              description="Add vitals, upload a diagnostic report, or log a past illness to build a longitudinal medical history."
+              actionLabel="+ Add Past Record"
+              onActionPress={() => setAddHistoryVisible(true)}
+            />
+          ) : (
+            <View className="gap-3">
+              {longitudinalTimeline.map((item, idx) => (
+                <View key={item.id} className="flex-row gap-3">
+                  <View className="items-center pt-5 w-5">
+                    <View
+                      className={`w-3.5 h-3.5 rounded-full border-2 ${
+                        item.kind === 'prescription'
+                          ? 'bg-[#0D9488] border-[#9EECE2]'
+                          : item.kind === 'vitals'
+                            ? 'bg-[#0F294A] border-slate-300'
+                            : 'bg-primary border-primary-border'
+                      }`}
+                    />
+                    {idx < longitudinalTimeline.length - 1 ? (
+                      <View className="flex-1 w-[2px] bg-slate-200 mt-1" />
+                    ) : null}
                   </View>
 
-                  {entry.medicinesUsed.length > 0 ? (
-                    <View className="gap-1.5">
-                      <Text className="text-base font-semibold text-slate-700">
-                        Medicines Used (tap for safety guide)
-                      </Text>
+                  <AppCard
+                    level="primary"
+                    onPress={item.doc ? () => setViewingDoc(item.doc!) : undefined}
+                    className="flex-1"
+                  >
+                    <View className="flex-row items-start justify-between gap-2">
+                      <View className="flex-1 gap-1">
+                        <Text className="text-[17px] font-bold text-[#0F294A] leading-6">
+                          {item.title}
+                        </Text>
+                        <Text className="text-sm text-slate-600">
+                          {item.subtitle}
+                        </Text>
+                      </View>
+                      <StatusBadge
+                        label={item.badgeLabel}
+                        variant={item.badgeVariant}
+                      />
+                    </View>
+
+                    {item.medicines && item.medicines.length > 0 ? (
                       <View className="flex-row flex-wrap gap-2">
-                        {entry.medicinesUsed.map((med, medIdx) => (
+                        {item.medicines.map((med, medIdx) => (
                           <Pressable
-                            key={`${entry.id}-${med.name}-${medIdx}`}
+                            key={`${item.id}-${med.name}-${medIdx}`}
                             onPress={() =>
                               handleOpenMedicineGuide(med.medicineId, med.name)
                             }
-                            className="min-h-[42px] bg-primary-soft border border-primary-border px-3.5 rounded-full flex-row items-center gap-1.5 active:opacity-80"
+                            className="min-h-[38px] bg-primary-soft border border-primary-border px-3 rounded-full flex-row items-center gap-1.5"
                           >
-                            <Pill size={15} color={THEME_COLORS.primary} />
-                            <Text className="text-base font-semibold text-primary-dark">
+                            <Pill size={14} color={THEME_COLORS.primary} />
+                            <Text className="text-sm font-semibold text-primary-dark">
                               {med.name}
                             </Text>
                           </Pressable>
                         ))}
                       </View>
-                    </View>
-                  ) : null}
+                    ) : null}
 
-                  <View className="bg-canvas border border-surface-border rounded-xl p-3">
-                    <Text className={bodyTextClass}>
-                      {entry.doctorNotes}
+                    <View className="bg-canvas border border-surface-border rounded-xl p-3">
+                      <Text className={bodyTextClass}>{item.notes}</Text>
+                    </View>
+                  </AppCard>
+                </View>
+              ))}
+            </View>
+          )}
+        </View>
+      ) : (
+        /* Lab Report Comparison Across Two Dates */
+        <View className="gap-3">
+          <SectionHeader
+            title="Lab Report Comparison"
+            subtitle="Compare extracted lab markers side-by-side across two test dates"
+          />
+
+          {!labCompareResult ? (
+            <EmptyState
+              icon={<Activity size={26} color="#0D9488" />}
+              title="Need 2+ Lab Reports to Compare"
+              description="Upload or sync at least two diagnostic or blood test reports to track Hemoglobin, HbA1c, Lipid Profile, or Thyroid changes over time."
+              actionLabel="+ Upload Lab Report"
+              onActionPress={() => setUploadVisible(true)}
+            />
+          ) : (
+            <AppCard level="primary">
+              <View className="gap-2">
+                <Text className="text-sm font-bold text-slate-600">
+                  Latest Report (B):
+                </Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerClassName="flex-row gap-2"
+                >
+                  {comparableLabReports.map((doc) => {
+                    const active = doc.id === labCompareResult.docNew.id;
+                    return (
+                      <Pressable
+                        key={`cmp-new-${doc.id}`}
+                        onPress={() => setCompareDocAId(doc.id)}
+                        className={`min-h-[42px] px-3.5 rounded-full border items-center justify-center ${
+                          active
+                            ? 'bg-[#0F294A] border-[#0F294A]'
+                            : 'bg-canvas border-surface-border'
+                        }`}
+                      >
+                        <Text
+                          className={`text-sm font-bold ${
+                            active ? 'text-white' : 'text-[#0F294A]'
+                          }`}
+                        >
+                          {doc.title} ({formatReadableDate(doc.documentDate)})
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+
+                <Text className="text-sm font-bold text-slate-600 pt-1">
+                  Comparison Report (A):
+                </Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerClassName="flex-row gap-2"
+                >
+                  {comparableLabReports
+                    .filter((d) => d.id !== labCompareResult.docNew.id)
+                    .map((doc) => {
+                      const active = doc.id === labCompareResult.docOld.id;
+                      return (
+                        <Pressable
+                          key={`cmp-old-${doc.id}`}
+                          onPress={() => setCompareDocBId(doc.id)}
+                          className={`min-h-[42px] px-3.5 rounded-full border items-center justify-center ${
+                            active
+                              ? 'bg-[#0D9488] border-[#0D9488]'
+                              : 'bg-canvas border-surface-border'
+                          }`}
+                        >
+                          <Text
+                            className={`text-sm font-bold ${
+                              active ? 'text-white' : 'text-[#0F294A]'
+                            }`}
+                          >
+                            {doc.title} ({formatReadableDate(doc.documentDate)})
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                </ScrollView>
+              </View>
+
+              <View className="gap-2 pt-1">
+                {labCompareResult.rows.map((row) => (
+                  <View
+                    key={`cmp-row-${row.testName}`}
+                    className="bg-canvas border border-surface-border rounded-xl p-3 gap-1.5"
+                  >
+                    <View className="flex-row items-center justify-between gap-2">
+                      <Text className="text-base font-bold text-[#0F294A] flex-1">
+                        {row.testName}
+                      </Text>
+                      <StatusBadge
+                        label={
+                          row.status === 'normal'
+                            ? 'Within Range'
+                            : row.status === 'borderline'
+                              ? 'Borderline'
+                              : 'Out of Range'
+                        }
+                        variant={
+                          row.status === 'normal'
+                            ? 'verified'
+                            : row.status === 'borderline'
+                              ? 'pending'
+                              : 'rx'
+                        }
+                      />
+                    </View>
+                    <View className="flex-row gap-2">
+                      <View className="flex-1 bg-white border border-surface-border rounded-lg p-2">
+                        <Text className="text-xs font-bold text-slate-500">
+                          {formatReadableDate(labCompareResult.docOld.documentDate)}
+                        </Text>
+                        <Text className="text-sm font-bold text-slate-700 mt-0.5">
+                          {row.oldVal}
+                        </Text>
+                      </View>
+                      <View className="flex-1 bg-mint border border-primary-border rounded-lg p-2">
+                        <Text className="text-xs font-bold text-[#0B6B5F]">
+                          {formatReadableDate(labCompareResult.docNew.documentDate)}
+                        </Text>
+                        <Text className="text-sm font-extrabold text-[#0F294A] mt-0.5">
+                          {row.newVal}
+                        </Text>
+                      </View>
+                    </View>
+                    <Text className="text-xs text-slate-500">
+                      Reference Range: {row.referenceRange}
                     </Text>
                   </View>
-                </SurfaceCard>
+                ))}
               </View>
-            ))}
-          </View>
+
+              <WarningBanner
+                tone="info"
+                message="Reference comparison only — share longitudinal lab changes with your doctor before adjusting medicines."
+              />
+            </AppCard>
+          )}
         </View>
       )}
 
@@ -1050,7 +1635,42 @@ export default function PatientLockerScreen() {
         onRefreshPin={() => {
           const nextPin = generateOneTimePin();
           setAccessPin(nextPin);
-          void saveLockerPin(nextPin, activeMemberId);
+          void saveLockerPin(nextPin, activeMemberId, patientId).then((exp) => {
+            if (exp) setPinExpiresAt(exp);
+          });
+          void recordSupabaseAuditLog({
+            userId: patientId,
+            recordId: 'doctor-pin',
+            action: 'doctor_pin_share',
+            actorId: patientId,
+            metadata: { refreshed: true, pinMasked: `****${nextPin.slice(-2)}` },
+          });
+          void appendConsentAuditLog(
+            {
+              actor: activeMember.fullName || activeMember.label,
+              action: 'Generated new 6-digit Doctor Access PIN',
+              expiryLabel: 'Previous PIN invalidated',
+            },
+            patientId
+          ).then(setAuditLogs);
+        }}
+        onRevokePin={() => {
+          setAccessPin('');
+          setPinExpiresAt(null);
+          void revokeDoctorPinAndConsent(patientId, activeMemberId).then(() => {
+            void appendConsentAuditLog(
+              {
+                actor: activeMember.fullName || activeMember.label,
+                action: 'Revoked Doctor PIN & active clinic consent',
+                expiryLabel: 'Revoked immediately',
+              },
+              patientId
+            ).then(setAuditLogs);
+            Alert.alert(
+              'Access Revoked',
+              'All active Doctor PIN sessions and temporary clinic access grants have been revoked.'
+            );
+          });
         }}
         doctors={bookedDoctors}
         onToggleDoctorAccess={handleToggleDoctorAccess}
@@ -1070,6 +1690,8 @@ export default function PatientLockerScreen() {
 
       <DocumentViewerModal
         document={viewingDoc}
+        patientId={patientId}
+        actorId={patientId}
         autoAnalyze={autoAnalyzeViewer}
         autoExplainRx={autoExplainRxViewer}
         imageBase64ForAnalysis={viewerImageBase64}
@@ -1193,6 +1815,126 @@ export default function PatientLockerScreen() {
         onClose={() => setReminderMedName(null)}
         medicineName={reminderMedName || 'Prescribed Medicine'}
       />
+
+      {/* Authoritative Backend Prescription QR Verifier Modal */}
+      <Modal
+        visible={qrCheckVisible}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => setQrCheckVisible(false)}
+      >
+        <SafeAreaView edges={['top', 'bottom']} className="flex-1 bg-canvas">
+          <View className="px-4 pt-4 pb-3 flex-row items-center justify-between border-b border-surface-border bg-surface">
+            <Text className="text-xl font-bold text-navy">
+              Verify Prescription Authenticity
+            </Text>
+            <Pressable
+              onPress={() => setQrCheckVisible(false)}
+              className="w-10 h-10 rounded-full bg-slate-100 items-center justify-center"
+            >
+              <X size={20} color={THEME_COLORS.navy} />
+            </Pressable>
+          </View>
+          <ScrollView
+            contentContainerClassName="p-4 gap-3.5"
+            keyboardShouldPersistTaps="handled"
+          >
+            <SurfaceCard className="gap-3">
+              <Text className="text-base text-slate-600 leading-6">
+                Enter or paste the Prescription Rx Code or QR verification token.
+                MEDCHOICE checks the live backend registry to confirm an
+                approved doctor&apos;s signature.
+              </Text>
+              <FormField
+                label="Rx Code or QR Verification Token"
+                placeholder="e.g., MC-RX-2026-4821"
+                value={qrInput}
+                onChangeText={setQrInput}
+              />
+              <PrimaryButton
+                label="Verify with Backend"
+                loading={qrChecking}
+                icon={<QrCode size={18} color={THEME_COLORS.navy} />}
+                onPress={() => void handleRunQrBackendCheck()}
+              />
+            </SurfaceCard>
+
+            {qrResult ? (
+              <SurfaceCard
+                className={`gap-2.5 border-2 ${
+                  qrResult.verified
+                    ? 'bg-benefit-bg border-benefit-border'
+                    : qrResult.offlineOrError
+                      ? 'bg-soft-orange-bg border-soft-orange-border'
+                      : 'bg-allergy-bg border-allergy-border'
+                }`}
+              >
+                <View className="flex-row items-center gap-2">
+                  {qrResult.verified ? (
+                    <ShieldCheck size={22} color={THEME_COLORS.benefitText} />
+                  ) : (
+                    <AlertTriangle
+                      size={22}
+                      color={
+                        qrResult.offlineOrError
+                          ? THEME_COLORS.softOrangeText
+                          : THEME_COLORS.warningText
+                      }
+                    />
+                  )}
+                  <Text
+                    className={`text-lg font-extrabold ${
+                      qrResult.verified
+                        ? 'text-benefit-text'
+                        : qrResult.offlineOrError
+                          ? 'text-soft-orange-text'
+                          : 'text-allergy-text'
+                    }`}
+                  >
+                    {qrResult.verified
+                      ? 'Verified Doctor Rx'
+                      : qrResult.status === 'pending_verification'
+                        ? 'Pending Verification'
+                        : qrResult.status === 'rejected'
+                          ? 'Verification Rejected'
+                          : qrResult.offlineOrError
+                            ? 'Backend Unreachable'
+                            : 'Not Verified'}
+                  </Text>
+                </View>
+
+                <Text className="text-base font-medium text-navy leading-6">
+                  {qrResult.message}
+                </Text>
+
+                {qrResult.found ? (
+                  <View className="bg-white/80 rounded-xl p-3 gap-1">
+                    <Text className="text-base text-navy font-bold">
+                      Doctor: {qrResult.doctorName || 'Not provided'}
+                    </Text>
+                    <Text className="text-base text-slate-700">
+                      Reg No: {qrResult.doctorRegNo || 'Unverified'}
+                    </Text>
+                    {qrResult.clinicName ? (
+                      <Text className="text-base text-slate-700">
+                        Clinic: {qrResult.clinicName}
+                      </Text>
+                    ) : null}
+                    <Text className="text-sm text-slate-600">
+                      Status: {qrResult.status}
+                      {qrResult.verifiedAt
+                        ? ` • Signed ${new Date(
+                            qrResult.verifiedAt
+                          ).toLocaleString()}`
+                        : ''}
+                    </Text>
+                  </View>
+                ) : null}
+              </SurfaceCard>
+            ) : null}
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
 
       {/* Add / Update Vitals Modal */}
       <Modal

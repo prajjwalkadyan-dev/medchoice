@@ -32,7 +32,7 @@ export default function IndexScreen() {
     return <Redirect href="/(admin)/dashboard" />;
   }
 
-  if (effectiveRole === 'doctor' || effectiveRole === 'clinic') {
+  if (effectiveRole === 'doctor' || effectiveRole === 'clinic' || doctorApplication) {
     if (!doctorApplication) {
       return <Redirect href="/(auth)/doctor-signup" />;
     }

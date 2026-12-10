@@ -1,7 +1,4 @@
-import {
-  callGeminiWithFallback,
-  extractJsonObject,
-} from './gemini-client';
+import { invokeMedchoiceAi } from './gemini-client';
 
 export interface GeminiScanResult {
   medicines: string[];
@@ -41,48 +38,34 @@ export async function scanMedicineImageWithGemini(
   base64Image: string,
   mimeType = 'image/jpeg'
 ): Promise<GeminiScanResult> {
-  const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  if (!base64Image) {
     return {
       medicines: [],
-      summary:
-        'Live label scanning is unavailable offline. Use the quick sample strips below.',
+      summary: 'No image data captured.',
       usedGemini: false,
-      error: 'Missing API key',
     };
   }
 
   try {
-    const prompt =
-      'Inspect this photo of a medicine strip, tablet pack, or doctor prescription. Extract ONLY clearly visible medicine brand names or generic drug names. Return strict JSON with shape {"medicines": ["Medicine Name 1"], "summary": "One short plain sentence describing what was read"}. If unreadable, return {"medicines": [], "summary": "Could not read medicine text clearly."}.';
-
-    const aiRes = await callGeminiWithFallback({
-      parts: [
-        { text: prompt },
-        {
-          inlineData: {
-            mimeType,
-            data: base64Image,
-          },
-        },
-      ],
-      useGoogleSearch: false,
-      temperature: 0.1,
+    const aiRes = await invokeMedchoiceAi<{
+      medicines?: unknown;
+      summary?: unknown;
+    }>('scan_label', {
+      base64Image,
+      mimeType,
+      mode: 'names_only',
     });
 
     if (!aiRes.ok) {
       return {
         medicines: [],
-        summary: 'Unable to scan medicine label cleanly right now.',
+        summary: aiRes.error,
         usedGemini: true,
         error: aiRes.error,
       };
     }
 
-    const parsed = extractJsonObject(aiRes.text) as {
-      medicines?: unknown;
-      summary?: unknown;
-    };
+    const parsed = aiRes.data;
 
     const medicines = Array.isArray(parsed.medicines)
       ? parsed.medicines

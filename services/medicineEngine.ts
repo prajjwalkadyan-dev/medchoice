@@ -1,8 +1,9 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { scopedUserKey } from '@/lib/local-store';
 
 import {
-  callGeminiWithFallback,
   extractJsonObject,
+  invokeMedchoiceAi,
 } from './gemini-client';
 import {
   FALLBACK_MEDICINES,
@@ -10,7 +11,7 @@ import {
   searchMedicinesUniversal,
 } from './medicines';
 
-export { callGeminiWithFallback, extractJsonObject };
+export { extractJsonObject, invokeMedchoiceAi };
 
 export type VerdictLanguage = 'en' | 'hi';
 
@@ -21,8 +22,23 @@ export interface MedicineVerdictAdditionalInfo {
   storage: string;
 }
 
+export interface MedicineAlternativeItem {
+  name: string;
+  salt: string;
+  strength: string;
+  manufacturer: string;
+  isGeneric: boolean;
+}
+
 export interface MedicineVerdict {
   found: boolean;
+  unreadable?: boolean;
+  unreadableReason?: string | null;
+  brandName?: string;
+  genericSalt?: string;
+  strength?: string;
+  dosageForm?: string;
+  rxOrOtc?: string;
   medicineName: string;
   activeSalt: string;
   allergyWarning: string | null;
@@ -31,6 +47,9 @@ export interface MedicineVerdict {
   manufacturer: string;
   expiryOrBestBefore: string;
   howToUse: string;
+  alternatives?: MedicineAlternativeItem[];
+  dataSource?: string;
+  lastUpdated?: string;
   additionalInfo: MedicineVerdictAdditionalInfo;
 }
 
@@ -46,8 +65,10 @@ const DEFAULT_TEXT_EXPIRY =
 function buildCacheKey(
   query: string,
   lang: VerdictLanguage,
-  allergies: string[]
-): string {
+  allergies: string[],
+  userId?: string | null
+): string | null {
+  if (!userId?.trim()) return null;
   const normQ = query
     .trim()
     .toLowerCase()
@@ -58,7 +79,10 @@ function buildCacheKey(
     .filter(Boolean)
     .sort()
     .join('_');
-  return `medchoice_verdict_v2_${normQ}_${lang}_${normA || 'none'}`;
+  return scopedUserKey(
+    userId,
+    `verdict_${normQ}_${lang}_${normA || 'none'}`
+  );
 }
 
 export function computeLocalAllergyWarning(
@@ -79,17 +103,175 @@ export function computeLocalAllergyWarning(
   return `Allergy Alert: "${medicineName}" (${activeSalt}) may conflict with your saved allergy profile (${matches.join(', ')}). Do not consume without a doctor's confirmation.`;
 }
 
+function splitSaltAndStrength(
+  rawSalt: string,
+  fallbackName: string
+): { salt: string; strength: string } {
+  const source = rawSalt || fallbackName;
+  const strengthMatch = source.match(
+    /\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%)(?:\s*(?:\+|\/)\s*\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%))?/i
+  );
+  const strength = strengthMatch ? strengthMatch[0].trim() : 'See pack label';
+  const salt = rawSalt
+    .replace(
+      /\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%)(?:\s*(?:\+|\/)\s*\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%))?/gi,
+      ''
+    )
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\(\s*\)/g, '')
+    .trim();
+  return {
+    salt: salt || rawSalt || 'Consult pharmacist to verify active salt',
+    strength,
+  };
+}
+
+function buildFallbackAlternatives(
+  salt: string,
+  strength: string,
+  brandName: string
+): MedicineAlternativeItem[] {
+  const lower = `${salt} ${brandName}`.toLowerCase();
+  if (lower.includes('paracetamol') || lower.includes('acetaminophen')) {
+    return [
+      {
+        name: 'Paracetamol IP (Jan Aushadhi / Generic)',
+        salt: 'Paracetamol',
+        strength: strength || '650 mg',
+        manufacturer: 'BPPI / Generic',
+        isGeneric: true,
+      },
+      {
+        name: 'Calpol 650 / Crocin 650',
+        salt: 'Paracetamol',
+        strength: strength || '650 mg',
+        manufacturer: 'GSK / Haleon',
+        isGeneric: false,
+      },
+    ];
+  }
+  if (lower.includes('pantoprazole') && lower.includes('domperidone')) {
+    return [
+      {
+        name: 'Pantoprazole + Domperidone Generic SR',
+        salt: 'Pantoprazole + Domperidone',
+        strength: strength || '40 mg + 30 mg',
+        manufacturer: 'Jan Aushadhi / Generic',
+        isGeneric: true,
+      },
+      {
+        name: 'Pantocid DSR',
+        salt: 'Pantoprazole + Domperidone',
+        strength: strength || '40 mg + 30 mg',
+        manufacturer: 'Sun Pharma',
+        isGeneric: false,
+      },
+    ];
+  }
+  if (lower.includes('amoxicillin') || lower.includes('clavulan')) {
+    return [
+      {
+        name: 'Co-Amoxiclav Generic 625',
+        salt: 'Amoxicillin + Clavulanic Acid',
+        strength: strength || '500 mg + 125 mg',
+        manufacturer: 'Standard Generic',
+        isGeneric: true,
+      },
+      {
+        name: 'Moxikind-CV 625',
+        salt: 'Amoxicillin + Clavulanic Acid',
+        strength: strength || '500 mg + 125 mg',
+        manufacturer: 'Mankind Pharma',
+        isGeneric: false,
+      },
+    ];
+  }
+  if (lower.includes('cetirizine')) {
+    return [
+      {
+        name: 'Cetirizine Hydrochloride IP Generic',
+        salt: 'Cetirizine',
+        strength: strength || '10 mg',
+        manufacturer: 'BPPI / Generic',
+        isGeneric: true,
+      },
+      {
+        name: 'Cetzine / Okacet 10',
+        salt: 'Cetirizine',
+        strength: strength || '10 mg',
+        manufacturer: 'GSK / Cipla',
+        isGeneric: false,
+      },
+    ];
+  }
+  if (lower.includes('azithromycin')) {
+    return [
+      {
+        name: 'Azithromycin IP Generic',
+        salt: 'Azithromycin',
+        strength: strength || '500 mg',
+        manufacturer: 'Standard Generic',
+        isGeneric: true,
+      },
+      {
+        name: 'Azee 500',
+        salt: 'Azithromycin',
+        strength: strength || '500 mg',
+        manufacturer: 'Cipla',
+        isGeneric: false,
+      },
+    ];
+  }
+  if (lower.includes('calcium') || lower.includes('vitamin d3')) {
+    return [
+      {
+        name: 'Calcium + Vitamin D3 Generic',
+        salt: 'Calcium Carbonate + Vitamin D3',
+        strength: strength || '500 mg + 250 IU',
+        manufacturer: 'BPPI / Generic',
+        isGeneric: true,
+      },
+      {
+        name: 'Cipcal 500',
+        salt: 'Calcium Carbonate + Vitamin D3',
+        strength: strength || '500 mg + 250 IU',
+        manufacturer: 'Cipla',
+        isGeneric: false,
+      },
+    ];
+  }
+  return [];
+}
+
 function normalizeVerdictPayload(
   raw: Record<string, unknown>,
   fallbackName: string,
   userAllergies: string[],
   isCameraScan: boolean
 ): MedicineVerdict {
-  const found = raw.found !== false;
+  const unreadable = raw.unreadable === true;
+  const found = !unreadable && raw.found !== false;
+  const unreadableReason =
+    typeof raw.unreadableReason === 'string' && raw.unreadableReason.trim()
+      ? raw.unreadableReason.trim()
+      : unreadable
+        ? 'The label text is blurry, glared, or missing active salt details. Hold the strip flat in bright light and retake the photo.'
+        : null;
+
   const medicineName = String(raw.medicineName || fallbackName || 'Unknown Medicine').trim();
   const activeSalt = String(
     raw.activeSalt || 'Consult pharmacist to verify active salt'
   ).trim();
+  const parsed = splitSaltAndStrength(activeSalt, medicineName);
+  const brandName = String(
+    raw.brandName ||
+      medicineName
+        .replace(/\s+\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%).*$/i, '')
+        .trim() ||
+      medicineName
+  ).trim();
+  const genericSalt = String(raw.genericSalt || parsed.salt).trim();
+  const strength = String(raw.strength || parsed.strength).trim();
 
   const treats = Array.isArray(raw.treats)
     ? raw.treats.map(String).map((s) => s.trim()).filter(Boolean)
@@ -103,6 +285,38 @@ function normalizeVerdictPayload(
     raw.additionalInfo && typeof raw.additionalInfo === 'object'
       ? (raw.additionalInfo as Record<string, unknown>)
       : {};
+
+  const dosageForm = String(
+    raw.dosageForm || additionalRaw.dosageForm || 'Tablet / Oral'
+  ).trim();
+  const rxRaw = String(
+    raw.rxOrOtc ||
+      additionalRaw.prescriptionRequired ||
+      'Confirm Rx / OTC status with a pharmacist'
+  ).trim();
+  const rxOrOtc = /\botc\b|over-the-counter/i.test(rxRaw)
+    ? 'OTC — Over-the-Counter'
+    : /\brx\b|prescription/i.test(rxRaw)
+      ? 'Rx — Prescription Required'
+      : rxRaw;
+
+  const rawAlternatives = Array.isArray(raw.alternatives)
+    ? raw.alternatives
+        .map((item: any) => ({
+          name: String(item?.name || '').trim(),
+          salt: String(item?.salt || genericSalt).trim(),
+          strength: String(item?.strength || strength).trim(),
+          manufacturer: String(item?.manufacturer || 'Standard Generic').trim(),
+          isGeneric: Boolean(item?.isGeneric),
+        }))
+        .filter((item: MedicineAlternativeItem) => item.name.length > 0)
+        .slice(0, 4)
+    : [];
+
+  const alternatives =
+    rawAlternatives.length > 0
+      ? rawAlternatives
+      : buildFallbackAlternatives(genericSalt, strength, brandName);
 
   const deterministicWarning = computeLocalAllergyWarning(
     medicineName,
@@ -128,6 +342,13 @@ function normalizeVerdictPayload(
 
   return {
     found,
+    unreadable,
+    unreadableReason,
+    brandName,
+    genericSalt,
+    strength,
+    dosageForm,
+    rxOrOtc,
     medicineName,
     activeSalt,
     allergyWarning,
@@ -147,12 +368,19 @@ function normalizeVerdictPayload(
       raw.howToUse ||
         'Take only as advised by a qualified doctor or as printed on the pack label.'
     ).trim(),
+    alternatives,
+    dataSource: String(
+      raw.dataSource ||
+        (isCameraScan
+          ? 'MEDCHOICE Label Scanner & Pharmacology Reference'
+          : 'MEDCHOICE Clinical Pharmacology Reference')
+    ).trim(),
+    lastUpdated: String(
+      raw.lastUpdated || new Date().toISOString().slice(0, 10)
+    ).trim(),
     additionalInfo: {
-      prescriptionRequired: String(
-        additionalRaw.prescriptionRequired ||
-          'Confirm Rx / OTC status with a pharmacist'
-      ).trim(),
-      dosageForm: String(additionalRaw.dosageForm || 'Tablet / Oral').trim(),
+      prescriptionRequired: rxOrOtc,
+      dosageForm,
       commonSideEffects: String(
         additionalRaw.commonSideEffects ||
           'Mild stomach upset or drowsiness in some people'
@@ -177,9 +405,24 @@ export function mapCatalogMedicineToVerdict(
     avoidIf,
     userAllergies
   );
+  const parsed = splitSaltAndStrength(med.genericSalt, med.brandName);
+  const brandName = med.brandName
+    .replace(/\s+\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%).*$/i, '')
+    .trim();
+  const rxOrOtc =
+    med.prescriptionType === 'Rx Required'
+      ? 'Rx — Prescription Required'
+      : 'OTC — Over-the-Counter';
 
   return {
     found: true,
+    unreadable: false,
+    unreadableReason: null,
+    brandName: brandName || med.brandName,
+    genericSalt: parsed.salt,
+    strength: parsed.strength,
+    dosageForm: med.dosageForm,
+    rxOrOtc,
     medicineName: med.brandName,
     activeSalt: med.genericSalt,
     allergyWarning,
@@ -191,11 +434,15 @@ export function mapCatalogMedicineToVerdict(
       med.precautions[0] ||
       med.summary ||
       'Follow your doctor’s prescribed schedule and read the package label.',
+    alternatives: buildFallbackAlternatives(
+      parsed.salt,
+      parsed.strength,
+      med.brandName
+    ),
+    dataSource: med.verifiedLabel || 'MEDCHOICE Verified Medicine Catalog',
+    lastUpdated: '2026-12-10',
     additionalInfo: {
-      prescriptionRequired:
-        med.prescriptionType === 'Rx Required'
-          ? 'Prescription Required (Rx)'
-          : 'Over-the-Counter (OTC)',
+      prescriptionRequired: rxOrOtc,
       dosageForm: med.dosageForm,
       commonSideEffects: med.commonSideEffects.slice(0, 3).join(', '),
       storage: 'Store in a cool, dry place below 30°C away from sunlight',
@@ -203,127 +450,11 @@ export function mapCatalogMedicineToVerdict(
   };
 }
 
-function buildSchemaPrompt(params: {
-  mode: 'search' | 'camera';
-  queryOrInstruction: string;
-  userAllergies: string[];
-  language: VerdictLanguage;
-}): string {
-  const langRule =
-    params.language === 'hi'
-      ? 'Write treats, avoidIf, howToUse, additionalInfo.commonSideEffects, and additionalInfo.storage in simple everyday Hindi (Devanagari script), while keeping medicineName, activeSalt, and manufacturer clear.'
-      : 'Write all descriptions in clean, jargon-free plain English.';
-
-  const expiryRule =
-    params.mode === 'camera'
-      ? 'Carefully inspect the image for printed EXP / Expiry / Use Before / Best Before date and place the exact date found (or "Not clearly visible on this side of strip/pack — check foil edge" if unreadable) in "expiryOrBestBefore".'
-      : `Set "expiryOrBestBefore" to "${DEFAULT_TEXT_EXPIRY}".`;
-
-  return `You are a clinical pharmacology assistant for MEDCHOICE.
-${params.queryOrInstruction}
-User's saved allergies: ${
-    params.userAllergies.length > 0 ? params.userAllergies.join(', ') : 'None saved'
-  }.
-${langRule}
-${expiryRule}
-
-Return ONLY valid JSON matching this EXACT schema (no markdown fences, no commentary):
-{
-  "found": true,
-  "medicineName": "Brand Name & Strength",
-  "activeSalt": "Generic salt composition",
-  "allergyWarning": "Warning ONLY if activeSalt conflicts with userAllergies, otherwise null",
-  "treats": [
-    "Plain-English disease or symptom 1",
-    "Plain-English disease or symptom 2"
-  ],
-  "avoidIf": [
-    "Who should not consume 1 (e.g., allergies, pregnancy, children)",
-    "Who should not consume 2 (e.g., liver/kidney disease, alcohol)"
-  ],
-  "manufacturer": "Company / Pharmaceutical manufacturer name",
-  "expiryOrBestBefore": "string",
-  "howToUse": "Clear, simple instructions on how to take/apply it (e.g., with or after food, water, general adult usage)",
-  "additionalInfo": {
-    "prescriptionRequired": "Prescription Required (Rx) or Over-the-Counter (OTC)",
-    "dosageForm": "Tablet / Capsule / Syrup / Ointment / Drops",
-    "commonSideEffects": "2-3 common mild side effects in plain English",
-    "storage": "e.g., Store in a cool, dry place below 30°C away from sunlight"
-  }
-}
-If this is NOT a real medicine or the photo has no readable medicine pack/prescription, set "found": false.`;
-}
-
-const GROUNDED_SEARCH_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
-  'gemini-2.5-flash-lite',
-] as const;
-
-async function callGroundedSearch(
-  apiKey: string,
-  prompt: string
-): Promise<
-  | { ok: true; verdictText: string }
-  | { ok: false; error: string; statusCode?: number }
-> {
-  let lastError = 'Grounded lookup unavailable';
-  let lastStatus: number | undefined;
-
-  for (const model of GROUNDED_SEARCH_MODELS) {
-    try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        model
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-      // Do NOT include responseMimeType with googleSearch (triggers HTTP 400)
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          tools: [{ googleSearch: {} }],
-        }),
-      });
-
-      if (response.ok) {
-        const payload = (await response.json()) as {
-          candidates?: Array<{
-            content?: { parts?: Array<{ text?: string }> };
-          }>;
-        };
-        const text = (payload.candidates?.[0]?.content?.parts ?? [])
-          .map((p) => p.text ?? '')
-          .join('\n')
-          .trim();
-
-        if (text) {
-          return { ok: true, verdictText: text };
-        }
-        lastError = `Empty response from ${model}`;
-        continue;
-      }
-
-      lastStatus = response.status;
-      lastError = `Code ${response.status} on ${model}`;
-      if (response.status === 404) {
-        continue;
-      }
-      // On 429 / quota / other non-200 errors, stop grounded attempts and fall back immediately
-      break;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : 'Network error';
-      break;
-    }
-  }
-
-  return { ok: false, error: lastError, statusCode: lastStatus };
-}
-
 export async function searchMedicineRealtime(
   rawQuery: string,
   userAllergies: string[] = [],
-  language: VerdictLanguage = 'en'
+  language: VerdictLanguage = 'en',
+  userId?: string | null
 ): Promise<MedicineEngineResponse> {
   const query = rawQuery.trim();
   if (!query) {
@@ -334,91 +465,60 @@ export async function searchMedicineRealtime(
     };
   }
 
-  const cacheKey = buildCacheKey(query, language, userAllergies);
-  try {
-    const cachedRaw = await AsyncStorage.getItem(cacheKey);
-    if (cachedRaw) {
-      const parsed = JSON.parse(cachedRaw) as MedicineVerdict;
-      if (parsed && parsed.medicineName) {
-        return { verdict: parsed, source: 'cache', error: null };
+  const cacheKey = buildCacheKey(query, language, userAllergies, userId);
+  if (cacheKey) {
+    try {
+      const cachedRaw = await AsyncStorage.getItem(cacheKey);
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw) as MedicineVerdict;
+        if (parsed && parsed.medicineName) {
+          return { verdict: parsed, source: 'cache', error: null };
+        }
       }
+    } catch {
+      // Ignore cache miss
     }
-  } catch {
-    // Ignore cache miss
   }
 
-  const prompt = buildSchemaPrompt({
-    mode: 'search',
-    queryOrInstruction: `Identify and verify this medicine query (could be a newly launched 2025–2026 brand, Indian brand like Tofajak, Dolo 650, Combiflam, Pan-D, a global brand, generic salt, or have minor typos): "${query}". Return ONLY a raw JSON object starting with { and ending with } with NO markdown fences.`,
-    userAllergies,
-    language,
-  });
-
-  const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY?.trim();
-  let lastErrMsg = 'API key missing in app bundle';
+  let lastErrMsg =
+    'MEDCHOICE live clinical database is temporarily unreachable. Please check your connection and try again.';
   let lastErrCode: number | undefined;
   let parsedSuccessfully = false;
 
-  if (apiKey) {
-    // 1. Primary Call: Grounded Live Search (tools: [{ googleSearch: {} }], no responseMimeType)
-    const groundedRes = await callGroundedSearch(apiKey, prompt);
-    if (groundedRes.ok) {
-      try {
-        const jsonObj = extractJsonObject(groundedRes.verdictText);
-        const verdict = normalizeVerdictPayload(
-          jsonObj,
-          query,
-          userAllergies,
-          false
-        );
-        parsedSuccessfully = true;
-        if (verdict.found) {
-          void AsyncStorage.setItem(cacheKey, JSON.stringify(verdict)).catch(
-            () => {}
-          );
-        }
-        return { verdict, source: 'gemini_live', error: null };
-      } catch {
-        // Malformed grounded text -> proceed seamlessly to ungrounded fallback
-      }
-    } else {
-      lastErrMsg = groundedRes.error;
-      lastErrCode = groundedRes.statusCode;
+  const edgeRes = await invokeMedchoiceAi<Record<string, unknown>>(
+    'medicine_search',
+    {
+      query,
+      userAllergies,
+      language,
+      schema: 'verdict',
     }
+  );
 
-    // 2. Automatic Ungrounded JSON Fallback (gemini-2.5-flash with responseMimeType: application/json)
-    const fallbackRes = await callGeminiWithFallback({
-      parts: [{ text: prompt }],
-      useGoogleSearch: false,
-      temperature: 0.1,
-    });
-
-    if (fallbackRes.ok) {
-      try {
-        const jsonObj = extractJsonObject(fallbackRes.text);
-        const verdict = normalizeVerdictPayload(
-          jsonObj,
-          query,
-          userAllergies,
-          false
+  if (edgeRes.ok) {
+    try {
+      const verdict = normalizeVerdictPayload(
+        edgeRes.data,
+        query,
+        userAllergies,
+        false
+      );
+      parsedSuccessfully = true;
+      if (verdict.found && cacheKey) {
+        void AsyncStorage.setItem(cacheKey, JSON.stringify(verdict)).catch(
+          () => {}
         );
-        parsedSuccessfully = true;
-        if (verdict.found) {
-          void AsyncStorage.setItem(cacheKey, JSON.stringify(verdict)).catch(
-            () => {}
-          );
-        }
-        return { verdict, source: 'gemini_live', error: null };
-      } catch {
-        parsedSuccessfully = false;
       }
-    } else {
-      lastErrMsg = fallbackRes.error;
-      lastErrCode = fallbackRes.statusCode;
+      return { verdict, source: 'gemini_live', error: null };
+    } catch {
+      parsedSuccessfully = false;
     }
+  } else {
+    lastErrMsg = edgeRes.error;
+    lastErrCode = edgeRes.statusCode;
   }
 
-  // 3. Offline local catalog + RxNorm/OpenFDA fallback
+  // Offline local catalog + RxNorm/OpenFDA fallback
   const qLower = query.toLowerCase();
   const localExact = FALLBACK_MEDICINES.find(
     (m) =>
@@ -446,13 +546,13 @@ export async function searchMedicineRealtime(
   return {
     verdict: null,
     source: 'gemini_live',
-    error: !apiKey
-      ? 'API key missing in app bundle'
-      : parsedSuccessfully
-        ? 'Could not parse medicine information. Please refine the name and try again.'
+    error: parsedSuccessfully
+      ? 'Could not parse medicine information. Please refine the name and try again.'
+      : lastErrCode === 401
+        ? lastErrMsg
         : lastErrCode
           ? `MEDCHOICE live clinical database is temporarily unreachable (Code ${lastErrCode}). Please try again.`
-          : `MEDCHOICE live clinical database is temporarily unreachable (${lastErrMsg}). Please try again.`,
+          : lastErrMsg,
   };
 }
 
@@ -470,43 +570,62 @@ export async function identifyMedicineFromImage(
     };
   }
 
-  const prompt = buildSchemaPrompt({
-    mode: 'camera',
-    queryOrInstruction:
-      'Inspect this photo of a medicine strip, bottle, carton, or doctor prescription. Identify the medicine brand, strength, generic active salt, manufacturer, and printed Expiry / Best Before date.',
-    userAllergies,
-    language,
-  });
+  const edgeRes = await invokeMedchoiceAi<Record<string, unknown>>(
+    'scan_label',
+    {
+      base64Image,
+      mimeType,
+      userAllergies,
+      language,
+      mode: 'verdict',
+    }
+  );
 
-  const aiRes = await callGeminiWithFallback({
-    parts: [
-      { text: prompt },
-      {
-        inlineData: {
-          mimeType,
-          data: base64Image,
-        },
-      },
-    ],
-    useGoogleSearch: false,
-    temperature: 0.1,
-  });
-
-  if (aiRes.ok) {
+  if (edgeRes.ok) {
     try {
-      const jsonObj = extractJsonObject(aiRes.text);
       const verdict = normalizeVerdictPayload(
-        jsonObj,
+        edgeRes.data,
         'Scanned Medicine',
         userAllergies,
         true
       );
+      const looksUncertain =
+        verdict.unreadable ||
+        !verdict.found ||
+        !verdict.genericSalt ||
+        /unknown medicine|scanned medicine|consult pharmacist/i.test(
+          `${verdict.medicineName} ${verdict.activeSalt}`
+        );
+      if (looksUncertain) {
+        return {
+          verdict: {
+            ...verdict,
+            found: false,
+            unreadable: true,
+            unreadableReason:
+              verdict.unreadableReason ||
+              'The medicine strip or label was too blurry, glared, or cropped to confirm the active salt reliably. Hold the pack flat in bright light and retake the photo.',
+          },
+          source: 'gemini_vision',
+          error: null,
+        };
+      }
       return { verdict, source: 'gemini_vision', error: null };
     } catch {
       return {
-        verdict: null,
+        verdict: {
+          ...normalizeVerdictPayload(
+            { found: false, unreadable: true },
+            'Scanned Medicine',
+            userAllergies,
+            true
+          ),
+          unreadable: true,
+          unreadableReason:
+            'Could not read the active salt or brand name clearly from the photo. Please hold the medicine strip flat in bright light and try again.',
+        },
         source: 'gemini_vision',
-        error: 'Could not read medicine details clearly from the photo.',
+        error: null,
       };
     }
   }
@@ -515,10 +634,10 @@ export async function identifyMedicineFromImage(
     verdict: null,
     source: 'gemini_vision',
     error:
-      aiRes.error === 'API key missing in app bundle'
-        ? 'API key missing in app bundle'
-        : aiRes.statusCode
-          ? `Unable to scan medicine label cleanly right now (Code ${aiRes.statusCode}). Please take a closer photo or pick a sample below.`
+      edgeRes.statusCode === 401
+        ? edgeRes.error
+        : edgeRes.statusCode
+          ? `Unable to scan medicine label cleanly right now (Code ${edgeRes.statusCode}). Please take a closer photo or pick a sample below.`
           : 'Unable to scan medicine label cleanly right now. Please take a closer photo or pick a sample below.',
   };
 }

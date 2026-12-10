@@ -52,8 +52,14 @@ import {
   type DocumentCategory,
   formatReadableDate,
   type HealthDocument,
+  recordSupabaseAuditLog,
+  resolveSignedStorageUrl,
 } from '@/lib/health-locker';
 import { extractLabMarkersForDocument } from '@/lib/lab-explainer';
+import {
+  HEALTH_RECORDS_BUCKET,
+  PRESCRIPTION_FILES_BUCKET,
+} from '@/lib/supabase';
 
 /* -------------------------------------------------------------------------- */
 /* 1. Share Access Code & Doctor Access Modal                                 */
@@ -64,6 +70,7 @@ interface ShareAccessModalProps {
   onClose: () => void;
   accessPin: string;
   onRefreshPin: () => void;
+  onRevokePin?: () => void;
   doctors: BookedDoctorAccess[];
   onToggleDoctorAccess: (doctorId: string) => void;
 }
@@ -73,6 +80,7 @@ export function ShareAccessModal({
   onClose,
   accessPin,
   onRefreshPin,
+  onRevokePin,
   doctors,
   onToggleDoctorAccess,
 }: ShareAccessModalProps) {
@@ -109,22 +117,38 @@ export function ShareAccessModal({
             </View>
 
             <Text className="text-4xl font-bold text-white tracking-[8px] my-1">
-              {accessPin}
+              {accessPin || 'REVOKED'}
             </Text>
 
             <Text className="text-base text-slate-200 text-center leading-6 px-2">
-              Share this temporary 6-digit PIN at the clinic reception or with your doctor to unlock your records for this visit.
+              {accessPin
+                ? 'Share this temporary 6-digit PIN (valid 2 hrs, single doctor) at the clinic reception or with your doctor.'
+                : 'Your previous Doctor PIN and active clinic consent grants have been revoked.'}
             </Text>
 
-            <Pressable
-              onPress={onRefreshPin}
-              className="min-h-[48px] px-4 rounded-xl bg-white/15 flex-row items-center gap-2 mt-1"
-            >
-              <RefreshCw size={18} color="#FFFFFF" />
-              <Text className="text-base font-semibold text-white">
-                Generate New PIN
-              </Text>
-            </Pressable>
+            <View className="flex-row flex-wrap gap-2 justify-center mt-1">
+              <Pressable
+                onPress={onRefreshPin}
+                className="min-h-[48px] px-4 rounded-xl bg-white/15 flex-row items-center gap-2"
+              >
+                <RefreshCw size={18} color="#FFFFFF" />
+                <Text className="text-base font-semibold text-white">
+                  Generate New PIN
+                </Text>
+              </Pressable>
+
+              {onRevokePin ? (
+                <Pressable
+                  onPress={onRevokePin}
+                  className="min-h-[48px] px-4 rounded-xl bg-allergy-text flex-row items-center gap-2"
+                >
+                  <X size={18} color="#FFFFFF" />
+                  <Text className="text-base font-semibold text-white">
+                    Revoke All PINs
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           </SurfaceCard>
 
           {/* Booked Doctors Toggle List */}
@@ -553,6 +577,8 @@ export function UploadDocumentModal({
 
 interface DocumentViewerModalProps {
   document: HealthDocument | null;
+  patientId?: string | null;
+  actorId?: string | null;
   onClose: () => void;
   onFindSpecialist?: (specialty: string) => void;
   autoAnalyze?: boolean;
@@ -562,12 +588,16 @@ interface DocumentViewerModalProps {
 
 export function DocumentViewerModal({
   document,
+  patientId,
+  actorId,
   onClose,
   onFindSpecialist,
   autoAnalyze = false,
   autoExplainRx = false,
   imageBase64ForAnalysis = null,
 }: DocumentViewerModalProps) {
+  const [signedFileUrl, setSignedFileUrl] = useState<string | null>(null);
+  const [signedJpgUrl, setSignedJpgUrl] = useState<string | null>(null);
   const [analysisLang, setAnalysisLang] = useState<'en-IN' | 'hi-IN'>('en-IN');
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisResult, setAnalysisResult] =
@@ -629,18 +659,63 @@ export function DocumentViewerModal({
   }
 
   useEffect(() => {
+    let active = true;
+    setSignedFileUrl(null);
+    setSignedJpgUrl(null);
     setAnalysisResult(null);
     setAnalyzing(false);
     setRxExplanation(null);
     setExplainingRx(false);
-    if (document && autoAnalyze) {
-      void runAiAnalysis(document, analysisLang);
+
+    if (document) {
+      const isRx =
+        document.category === 'Prescriptions' ||
+        Boolean(document.verificationId);
+
+      if (!document.pdfUrl && !document.fileUrl && (patientId || actorId)) {
+        void recordSupabaseAuditLog({
+          userId: patientId ?? actorId ?? null,
+          recordId: document.id,
+          action: 'record_view',
+          actorId: actorId ?? patientId ?? null,
+          metadata: { title: document.title, category: document.category },
+        });
+      }
+
+      void (async () => {
+        const [resolvedFile, resolvedJpg] = await Promise.all([
+          resolveSignedStorageUrl(document.pdfUrl || document.fileUrl, {
+            bucket: isRx ? PRESCRIPTION_FILES_BUCKET : HEALTH_RECORDS_BUCKET,
+            recordId: document.id,
+            patientId: patientId ?? null,
+            actorId: actorId ?? patientId ?? null,
+            logView: Boolean(document.pdfUrl || document.fileUrl),
+          }),
+          resolveSignedStorageUrl(document.jpgUrl, {
+            bucket: PRESCRIPTION_FILES_BUCKET,
+            recordId: document.id,
+            patientId: patientId ?? null,
+            actorId: actorId ?? patientId ?? null,
+            logView: false,
+          }),
+        ]);
+        if (!active) return;
+        setSignedFileUrl(resolvedFile);
+        setSignedJpgUrl(resolvedJpg);
+      })();
+
+      if (autoAnalyze) {
+        void runAiAnalysis(document, analysisLang);
+      }
+      if (autoExplainRx) {
+        void runRxExplain(document, analysisLang);
+      }
     }
-    if (document && autoExplainRx) {
-      void runRxExplain(document, analysisLang);
-    }
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [document?.id, autoAnalyze, autoExplainRx]);
+  }, [document?.id, autoAnalyze, autoExplainRx, patientId, actorId]);
 
   if (!document) return null;
 
@@ -677,7 +752,7 @@ export function DocumentViewerModal({
         message: `${document.title} (${document.issuerName} • ${formatReadableDate(
           document.documentDate
         )})\n\n${document.summaryText}${
-          document.fileUrl ? `\n\nFile: ${document.fileUrl}` : ''
+          signedFileUrl ? `\n\nTemporary Link (15 min): ${signedFileUrl}` : ''
         }`,
       });
     } catch {
@@ -685,14 +760,25 @@ export function DocumentViewerModal({
     }
   }
 
-  function handleDownloadOrOpen() {
+  async function handleDownloadOrOpen() {
     if (!document) return;
-    if (document.fileUrl) {
-      void Linking.openURL(document.fileUrl);
+    const targetUrl =
+      signedFileUrl ??
+      (await resolveSignedStorageUrl(document.fileUrl, {
+        bucket: isPrescription
+          ? PRESCRIPTION_FILES_BUCKET
+          : HEALTH_RECORDS_BUCKET,
+        recordId: document.id,
+        patientId,
+        actorId: actorId ?? patientId,
+        logView: true,
+      }));
+    if (targetUrl) {
+      void Linking.openURL(targetUrl);
     } else {
       Alert.alert(
         'Verified Health Record',
-        'This sample record preview is ready. Uploaded PDFs or synced lab files open directly for download.'
+        'No remote attachment is linked to this record summary yet.'
       );
     }
   }
@@ -726,10 +812,10 @@ export function DocumentViewerModal({
         </View>
 
         <ScrollView contentContainerClassName="p-4 gap-4 flex-grow">
-          {isImage && document.fileUrl ? (
+          {isImage && signedFileUrl ? (
             <SurfaceCard className="p-2 items-center justify-center bg-slate-900">
               <Image
-                source={{ uri: document.fileUrl }}
+                source={{ uri: signedFileUrl }}
                 resizeMode="contain"
                 style={{ width: '100%', height: 420 }}
               />
@@ -762,10 +848,10 @@ export function DocumentViewerModal({
           {/* QR-Verified Digital Prescription Card */}
           {isPrescription ? (
             <>
-              {document.jpgUrl ? (
+              {signedJpgUrl ? (
                 <SurfaceCard className="p-2 gap-2">
                   <Image
-                    source={{ uri: document.jpgUrl }}
+                    source={{ uri: signedJpgUrl }}
                     resizeMode="contain"
                     style={{ width: '100%', height: 340, borderRadius: 10 }}
                   />
@@ -784,17 +870,28 @@ export function DocumentViewerModal({
                         document.verificationId || document.id
                       }.pdf`,
                       mimeType: 'application/pdf',
+                      bucket: PRESCRIPTION_FILES_BUCKET,
+                      recordId: document.id,
+                      patientId,
+                      actorId: actorId ?? patientId,
                       fallbackHtmlData: {
                         rxCode: document.verificationId || document.id,
                         clinicName: document.issuerName,
-                        doctorName: document.doctorName || 'MEDCHOICE Doctor',
-                        doctorRegNo:
-                          document.doctorRegNumber || 'NMC-Verified',
+                        doctorName:
+                          document.doctorName ||
+                          document.issuerName ||
+                          'Doctor Not Listed',
+                        doctorRegNo: document.doctorRegNumber || 'Unverified',
                         patientName: 'Patient',
                         issuedDate: formatReadableDate(document.documentDate),
                         diagnosis: document.diagnosisText || document.title,
                         medicines: rxMedicines,
                         advice: document.adviceText,
+                        verificationStatus:
+                          document.prescriptionStatus ?? 'generated',
+                        verifiedByDoctorId:
+                          document.verifiedByDoctorId ?? null,
+                        verificationToken: document.verificationToken ?? null,
                       },
                     })
                   }
@@ -812,6 +909,10 @@ export function DocumentViewerModal({
                           document.verificationId || document.id
                         }.jpg`,
                         mimeType: 'image/jpeg',
+                        bucket: PRESCRIPTION_FILES_BUCKET,
+                        recordId: document.id,
+                        patientId,
+                        actorId: actorId ?? patientId,
                       })
                     }
                     className="flex-1"
@@ -821,10 +922,18 @@ export function DocumentViewerModal({
 
               <QrPrescriptionCard
                 verificationId={
-                  document.verificationId || `MC-RX-2026-${document.id.slice(-4)}`
+                  document.verificationId || `MC-RX-${document.id.slice(-4)}`
                 }
-                doctorName={document.doctorName || 'Dr. Meera Nair'}
-                doctorRegNumber={document.doctorRegNumber || 'NMC-2016-44120'}
+                verificationToken={document.verificationToken}
+                prescriptionStatus={document.prescriptionStatus ?? 'generated'}
+                verifiedByDoctorId={document.verifiedByDoctorId}
+                verifiedAt={document.verifiedAt}
+                doctorName={
+                  document.doctorName ||
+                  document.issuerName ||
+                  'Doctor Not Listed'
+                }
+                doctorRegNumber={document.doctorRegNumber || 'Unverified'}
                 clinicName={document.issuerName}
                 issuedDate={formatReadableDate(document.documentDate)}
                 diagnosis={document.diagnosisText || document.title}
@@ -987,10 +1096,10 @@ export function DocumentViewerModal({
               <PrimaryButton
                 label={
                   analyzing
-                    ? 'Analyzing Lab Report...'
+                    ? 'Reading Report Values...'
                     : analysisResult
-                      ? 'Re-Analyze Report with AI'
-                      : 'Analyze My Report with AI'
+                      ? 'Re-Extract & Explain Report'
+                      : 'Extract Values & Explain Report'
                 }
                 icon={<Sparkles size={19} color={THEME_COLORS.navy} />}
                 loading={analyzing}
@@ -1001,14 +1110,14 @@ export function DocumentViewerModal({
                 <View className="bg-mint border border-primary-border rounded-xl p-3.5 flex-row items-center gap-3">
                   <ActivityIndicator color={THEME_COLORS.primaryDark} />
                   <Text className="text-base font-medium text-navy flex-1">
-                    Reading test parameters and preparing plain-language insights...
+                    Extracting printed lab values, reference ranges, and simple terminology definitions...
                   </Text>
                 </View>
               ) : null}
 
               {analysisResult ? (
                 <View className="gap-3.5">
-                  {/* Overall Status & Reassuring Summary */}
+                  {/* Overall Reference Summary (Non-Diagnostic) */}
                   <View
                     className={`rounded-xl p-3.5 border gap-2 ${
                       analysisResult.overallStatus === 'Normal'
@@ -1024,13 +1133,13 @@ export function DocumentViewerModal({
                             : 'text-soft-orange-text'
                         }`}
                       >
-                        Overall Status: {analysisResult.overallStatus}
+                        Range Match Summary: {analysisResult.overallStatus}
                       </Text>
                       <View className="bg-surface px-2.5 py-1 rounded-full border border-surface-border">
-                        <Text className="text-base font-semibold text-navy">
+                        <Text className="text-xs font-semibold text-navy">
                           {analysisResult.usedGemini
-                            ? 'MEDCHOICE Clinical Insights'
-                            : 'Lab Summary Guide'}
+                            ? 'MEDCHOICE Report Guide'
+                            : 'Printed Reference Guide'}
                         </Text>
                       </View>
                     </View>
@@ -1039,17 +1148,43 @@ export function DocumentViewerModal({
                     </Text>
                   </View>
 
-                  {/* Key Test Markers Table */}
+                  {/* 1. Extracted Lab Values */}
                   <View className="gap-2">
                     <Text className="text-base font-bold text-navy">
-                      AI Extracted Test Markers
+                      1. Extracted Lab Values
                     </Text>
-                    {analysisResult.markers.map((marker, idx) => {
-                      const isHigh = marker.status === 'High';
-                      const isLow = marker.status === 'Low';
+                    {analysisResult.extractedValues.map((row, idx) => (
+                      <View
+                        key={`${row.testName}-${idx}`}
+                        className="bg-surface border border-surface-border rounded-xl p-3 gap-1"
+                      >
+                        <View className="flex-row items-center justify-between gap-2">
+                          <Text className="text-base font-bold text-navy flex-1">
+                            {row.testName}
+                          </Text>
+                          <Text className="text-base font-extrabold text-navy">
+                            {row.measuredValue}{' '}
+                            {row.unit && row.unit !== '-' ? row.unit : ''}
+                          </Text>
+                        </View>
+                        <Text className="text-sm text-slate-600">
+                          Printed Reference Range: {row.referenceRange}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+
+                  {/* 2. Out-of-Range Comparison */}
+                  <View className="gap-2">
+                    <Text className="text-base font-bold text-navy">
+                      2. Out-of-Range Comparison
+                    </Text>
+                    {analysisResult.outOfRangeComparisons.map((cmp, idx) => {
+                      const isHigh = cmp.flag === 'High';
+                      const isLow = cmp.flag === 'Low';
                       return (
                         <View
-                          key={`${marker.parameter}-${idx}`}
+                          key={`${cmp.testName}-cmp-${idx}`}
                           className={`rounded-xl p-3.5 border gap-1.5 ${
                             isHigh
                               ? 'bg-allergy-bg border-allergy-border'
@@ -1060,11 +1195,11 @@ export function DocumentViewerModal({
                         >
                           <View className="flex-row items-center justify-between gap-2">
                             <Text className="text-base font-bold text-navy flex-1">
-                              {marker.parameter}
+                              {cmp.testName}
                             </Text>
                             <View className="bg-surface px-2.5 py-0.5 rounded-full border border-surface-border">
                               <Text
-                                className={`text-base font-bold ${
+                                className={`text-sm font-bold ${
                                   isHigh
                                     ? 'text-allergy-text'
                                     : isLow
@@ -1072,32 +1207,39 @@ export function DocumentViewerModal({
                                       : 'text-benefit-text'
                                 }`}
                               >
-                                {marker.status}
+                                {cmp.flag}
                               </Text>
                             </View>
                           </View>
-                          <View className="flex-row items-center justify-between gap-2">
-                            <Text className="text-base font-bold text-navy">
-                              Value: {marker.value}
-                            </Text>
-                            <Text className="text-base text-slate-600">
-                              Ref: {marker.normalRange}
-                            </Text>
-                          </View>
-                          <Text className="text-base text-ink leading-6">
-                            {marker.explanation}
+                          <Text className="text-sm text-ink leading-5">
+                            {cmp.comparisonNote}
                           </Text>
                         </View>
                       );
                     })}
                   </View>
 
-                  {/* Recommended Specialist & Questions */}
-                  <View className="bg-canvas border border-surface-border rounded-xl p-3.5 gap-2">
+                  {/* 3. Plain-Language Terminology Guide & Questions for Your Doctor */}
+                  <View className="bg-canvas border border-surface-border rounded-xl p-3.5 gap-2.5">
                     <Text className="text-base font-bold text-navy">
-                      Recommended Specialist: {analysisResult.recommendedSpecialist}
+                      3. Plain-Language Terminology Guide &amp; Questions for Your Doctor
                     </Text>
-                    <Text className="text-base font-semibold text-slate-700">
+
+                    {analysisResult.terminologyGuide.map((item, tIdx) => (
+                      <View
+                        key={`term-${tIdx}`}
+                        className="bg-surface border border-surface-border rounded-xl p-3 gap-1"
+                      >
+                        <Text className="text-sm font-bold text-navy">
+                          {item.term}
+                        </Text>
+                        <Text className="text-sm text-ink leading-5">
+                          {item.meaning}
+                        </Text>
+                      </View>
+                    ))}
+
+                    <Text className="text-base font-semibold text-slate-700 pt-1">
                       Questions to Ask Your Doctor:
                     </Text>
                     {analysisResult.questionsForDoctor.map((q, qIdx) => (
@@ -1108,6 +1250,9 @@ export function DocumentViewerModal({
                         • {q}
                       </Text>
                     ))}
+                    <Text className="text-sm font-bold text-navy pt-1">
+                      Suggested Specialty to Review With: {analysisResult.recommendedSpecialist}
+                    </Text>
                     {onFindSpecialist ? (
                       <PrimaryButton
                         label={`Book Recommended Specialist (${analysisResult.recommendedSpecialist})`}
@@ -1120,7 +1265,7 @@ export function DocumentViewerModal({
                     ) : null}
                   </View>
 
-                  {/* Educational Disclaimer */}
+                  {/* Strict Non-Diagnostic Disclaimer */}
                   <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl p-3">
                     <Text className="text-base font-medium text-soft-orange-text leading-6">
                       {analysisResult.disclaimer}

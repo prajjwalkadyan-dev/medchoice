@@ -5,6 +5,7 @@ import type React from 'react';
 import { Linking, Platform, type View } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 
+import { resolveSignedStorageUrl } from '@/lib/health-locker';
 import {
   PrescriptionDocumentView,
   type PrescriptionSlipData,
@@ -132,7 +133,11 @@ export function buildPrescriptionHtml(data: PrescriptionSlipData): string {
 <body>
   <div class="card">
     <div class="header">
-      <div class="brand">MEDCHOICE VERIFIED DIGITAL PRESCRIPTION</div>
+      <div class="brand">${
+        data.verificationStatus === 'verified' && data.verifiedByDoctorId
+          ? 'MEDCHOICE VERIFIED DIGITAL PRESCRIPTION'
+          : 'MEDCHOICE DIGITAL PRESCRIPTION SLIP'
+      }</div>
       <div class="clinic">${escapeHtml(data.clinicName)}</div>
       ${
         data.clinicAddress
@@ -204,13 +209,23 @@ export function buildPrescriptionHtml(data: PrescriptionSlipData): string {
 
     <div class="footer" style="align-items:center;">
       <div>
-        <div><strong>Digitally Signed via MEDCHOICE Verified Partner Portal</strong></div>
+        <div><strong>${
+          data.verificationStatus === 'verified' && data.verifiedByDoctorId
+            ? 'Digitally Signed via MEDCHOICE Verified Partner Portal'
+            : data.verificationStatus === 'pending_verification'
+              ? 'Pending Backend Verification'
+              : 'Self-Generated Digital Slip (Unverified)'
+        }</strong></div>
         <div style="margin-top:4px;color:#0B7E71;font-weight:700;">QR Verification ID: ${escapeHtml(
           data.rxCode
         )}</div>
       </div>
       <div style="padding:4px;background:#FFFFFF;border:1px solid #DCE4EE;border-radius:8px;line-height:0;">
-        ${buildQrSvgMarkup(data.rxCode)}
+        ${buildQrSvgMarkup(
+          data.verificationToken
+            ? `${data.rxCode}|${data.verificationToken}`
+            : data.rxCode
+        )}
       </div>
     </div>
   </div>
@@ -238,11 +253,8 @@ async function uploadUriToBucket(
 
     if (error) return null;
 
-    const { data } = supabase.storage
-      .from(PRESCRIPTION_FILES_BUCKET)
-      .getPublicUrl(storagePath);
-
-    return data.publicUrl;
+    // Return relative storage path rather than a permanent public URL
+    return storagePath;
   } catch {
     return null;
   }
@@ -320,11 +332,23 @@ export async function downloadOrSharePrescriptionFile(input: {
   url?: string | null;
   fileName: string;
   mimeType: 'application/pdf' | 'image/jpeg';
+  bucket?: string;
+  recordId?: string | null;
+  patientId?: string | null;
+  actorId?: string | null;
   fallbackHtmlData?: PrescriptionSlipData;
 }): Promise<void> {
+  const resolvedUrl = await resolveSignedStorageUrl(input.url, {
+    bucket: input.bucket ?? PRESCRIPTION_FILES_BUCKET,
+    recordId: input.recordId ?? input.fileName,
+    patientId: input.patientId,
+    actorId: input.actorId ?? input.patientId,
+    logView: true,
+  });
+
   if (Platform.OS === 'web') {
-    if (input.url) {
-      await Linking.openURL(input.url);
+    if (resolvedUrl) {
+      await Linking.openURL(resolvedUrl);
       return;
     }
     if (input.fallbackHtmlData) {
@@ -335,10 +359,10 @@ export async function downloadOrSharePrescriptionFile(input: {
     return;
   }
 
-  if (input.url) {
+  if (resolvedUrl) {
     try {
       const targetUri = `${FileSystem.cacheDirectory ?? ''}${input.fileName}`;
-      const download = await FileSystem.downloadAsync(input.url, targetUri);
+      const download = await FileSystem.downloadAsync(resolvedUrl, targetUri);
       const canShare = await Sharing.isAvailableAsync();
       if (canShare) {
         await Sharing.shareAsync(download.uri, {
@@ -347,10 +371,10 @@ export async function downloadOrSharePrescriptionFile(input: {
         });
         return;
       }
-      await Linking.openURL(input.url);
+      await Linking.openURL(resolvedUrl);
       return;
     } catch {
-      await Linking.openURL(input.url);
+      await Linking.openURL(resolvedUrl);
       return;
     }
   }

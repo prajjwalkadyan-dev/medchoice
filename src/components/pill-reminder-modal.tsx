@@ -15,6 +15,7 @@ import {
   SurfaceCard,
   THEME_COLORS,
 } from '@/components/carevault-ui';
+import { useAuth } from '@/context/auth-context';
 import { useFamily } from '@/context/family-context';
 import {
   type FoodTiming,
@@ -46,7 +47,9 @@ export function PillReminderModal({
   onClose,
   medicineName,
 }: PillReminderModalProps) {
+  const { user } = useAuth();
   const { activeMember, activeMemberId, seniorMode } = useFamily();
+  const userId = user?.id ?? null;
 
   const [selectedTimes, setSelectedTimes] = useState<PillTimeOfDay[]>([
     'Morning',
@@ -58,8 +61,8 @@ export function PillReminderModal({
   useEffect(() => {
     if (!visible) return;
     setSavedBanner(false);
-    void loadPillReminders(activeMemberId).then(setReminders);
-  }, [visible, activeMemberId]);
+    void loadPillReminders(activeMemberId, userId).then(setReminders);
+  }, [visible, activeMemberId, userId]);
 
   function toggleTime(t: PillTimeOfDay) {
     setSavedBanner(false);
@@ -83,14 +86,15 @@ export function PillReminderModal({
         timesOfDay: selectedTimes,
         foodTiming,
       },
-      activeMemberId
+      activeMemberId,
+      userId
     );
     setReminders(updated);
     setSavedBanner(true);
   }
 
   async function handleDelete(id: string) {
-    const updated = await removePillReminder(id, activeMemberId);
+    const updated = await removePillReminder(id, activeMemberId, userId);
     setReminders(updated);
   }
 

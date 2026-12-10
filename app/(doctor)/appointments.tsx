@@ -61,12 +61,15 @@ import {
   fetchHealthDocuments,
   loadOrCreateLockerPin,
   loadPatientProfile,
+  redeemDoctorPinSession,
 } from '@/lib/health-locker';
 import { isSupabaseConfigured, supabase } from '../../services/supabase';
 
 export default function DoctorAppointmentsScreen() {
   const router = useRouter();
   const {
+    user,
+    profile,
     displayName,
     doctorApplication,
     refreshAuthProfile,
@@ -82,8 +85,8 @@ export default function DoctorAppointmentsScreen() {
   const [liveAppointments, setLiveAppointments] = useState<
     PatientAppointmentEntry[]
   >([]);
-  const [reportsCount, setReportsCount] = useState(4);
-  const [allergyAlertsCount, setAllergyAlertsCount] = useState(3);
+  const [reportsCount, setReportsCount] = useState(0);
+  const [allergyAlertsCount, setAllergyAlertsCount] = useState(0);
   const [tokenState, setTokenState] = useState<ClinicTokenState>({
     currentlyServingToken: 11,
     avgMinutesPerPatient: 8,
@@ -107,9 +110,9 @@ export default function DoctorAppointmentsScreen() {
     ] = await Promise.all([
       loadClinicSetup(displayName),
       loadDoctorQueue(),
-      loadOrCreateLockerPin(),
+      loadOrCreateLockerPin('self', user?.id ?? null),
       fetchHealthDocuments(null),
-      loadPatientProfile(),
+      loadPatientProfile(null, 'self', user?.id ?? null),
       loadClinicTokenState(doctorApplication?.id),
       loadDoctorAppointmentsFromSupabase(doctorApplication?.id),
     ]);
@@ -121,7 +124,7 @@ export default function DoctorAppointmentsScreen() {
     setAllergyAlertsCount(profile.allergies.length);
     setTokenState(loadedToken);
     setSetupLoaded(true);
-  }, [displayName, doctorApplication?.id, refreshAuthProfile]);
+  }, [displayName, doctorApplication?.id, refreshAuthProfile, user?.id]);
 
   useFocusEffect(
     useCallback(() => {
@@ -228,20 +231,32 @@ export default function DoctorAppointmentsScreen() {
       return;
     }
 
-    const updatedQueue = queue.map((item) =>
-      item.isPrimaryDemoPatient || !item.historyShared
-        ? { ...item, historyShared: true }
+    const redeemRes = await redeemDoctorPinSession(cleaned, user?.id ?? null);
+    if (!redeemRes.ok || !redeemRes.patientId) {
+      Alert.alert(
+        'PIN Unlock Denied',
+        redeemRes.error ||
+          'Invalid, expired, revoked, or unauthorized Health Locker PIN.'
+      );
+      return;
+    }
+
+    const updatedQueue = queue.map((item, idx) =>
+      idx === 0
+        ? {
+            ...item,
+            id: redeemRes.patientId || item.id,
+            patientName: redeemRes.patientName || item.patientName,
+            bloodGroup: redeemRes.bloodGroup || item.bloodGroup,
+            age: redeemRes.age ?? item.age,
+            allergiesOverride: redeemRes.allergies ?? item.allergiesOverride,
+            historyShared: true,
+          }
         : item
     );
     setQueue(updatedQueue);
     await saveDoctorQueue(updatedQueue);
-
-    const targetPatient =
-      cleaned === activeLockerPin
-        ? updatedQueue.find((p) => p.isPrimaryDemoPatient) ?? updatedQueue[0]
-        : updatedQueue.find((p) => p.id === 'q-3') ?? updatedQueue[0];
-
-    await setActiveQueuePatientId(targetPatient.id);
+    await setActiveQueuePatientId(updatedQueue[0].id);
     setPinInput('');
     setPinModalVisible(false);
     router.push('/(doctor)/patient-view');
@@ -250,7 +265,10 @@ export default function DoctorAppointmentsScreen() {
   const pendingRxCount = queue.filter((p) => p.historyShared).length;
 
   const isApprovedDoctor =
-    isSuperAdmin || doctorApplication?.verification_status === 'verified';
+    isSuperAdmin ||
+    ((profile?.role === 'doctor' || profile?.role === 'clinic') &&
+      doctorApplication?.verification_status === 'verified' &&
+      Boolean(doctorApplication?.medical_reg_number?.trim()));
 
   if (!setupLoaded) {
     return (

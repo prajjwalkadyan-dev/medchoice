@@ -157,7 +157,7 @@ export default function DoctorSignupScreen() {
     }
 
     setAuthLoading(true);
-    const res = await requestEmailOtp(clean, partnerRole);
+    const res = await requestEmailOtp(clean);
     setAuthLoading(false);
 
     if (!res.ok) {
@@ -203,8 +203,7 @@ export default function DoctorSignupScreen() {
     setAuthLoading(true);
     const res = await verifyEmailOtp(
       partnerEmail.trim().toLowerCase(),
-      code,
-      partnerRole
+      code
     );
     setAuthLoading(false);
 

@@ -1,21 +1,18 @@
 import { useFocusEffect, useRouter } from 'expo-router';
 import {
   Activity,
+  AlarmClock,
   Bell,
-  BookOpen,
-  Building2,
-  CalendarCheck2,
   Camera,
   ChevronRight,
+  Clock3,
   FileText,
   FolderHeart,
   Pill,
   Search,
+  Settings,
   ShieldAlert,
-  Sparkles,
-  Star,
   Stethoscope,
-  UserRound,
   Video,
   X,
 } from 'lucide-react-native';
@@ -39,6 +36,13 @@ import {
   SurfaceCard,
   THEME_COLORS,
 } from '@/components/carevault-ui';
+import {
+  AppCard,
+  EmptyState,
+  SectionHeader,
+  StatusBadge,
+  WarningBanner,
+} from '@/components/ui';
 import { EmergencyCardModal } from '@/components/emergency-card-modal';
 import { FamilySwitcherPill } from '@/components/family-switcher';
 import { MedchoiceLogo } from '@/components/medchoice-logo';
@@ -59,14 +63,13 @@ import {
   saveNotificationPrefs,
 } from '@/lib/ecosystem-store';
 import {
-  DEFAULT_PATIENT_PROFILE,
   fetchHealthDocuments,
   formatReadableDate,
   type HealthDocument,
   loadPatientProfile,
-  SAMPLE_HEALTH_DOCUMENTS,
 } from '@/lib/health-locker';
 import { FALLBACK_MEDICINES } from '@/lib/medicines';
+import { loadPillReminders, type PillReminder } from '@/lib/pill-reminders';
 
 function getTimeGreeting(): string {
   const hour = new Date().getHours();
@@ -98,13 +101,10 @@ export default function PatientHomeScreen() {
   const [appointments, setAppointments] = useState<PatientAppointmentEntry[]>(
     []
   );
-  const [recentReports, setRecentReports] = useState<HealthDocument[]>(
-    SAMPLE_HEALTH_DOCUMENTS.slice(0, 2)
-  );
+  const [recentReports, setRecentReports] = useState<HealthDocument[]>([]);
   const [verifiedDoctors, setVerifiedDoctors] = useState<DoctorProfile[]>([]);
-  const [activeAllergies, setActiveAllergies] = useState<string[]>(
-    DEFAULT_PATIENT_PROFILE.allergies
-  );
+  const [pillReminders, setPillReminders] = useState<PillReminder[]>([]);
+  const [activeAllergies, setActiveAllergies] = useState<string[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>({
     appointmentReminders: true,
@@ -118,23 +118,46 @@ export default function PatientHomeScreen() {
   const [refreshing, setRefreshing] = useState(false);
 
   const loadDashboard = useCallback(async () => {
-    const [medIds, apts, docs, notifs, prefs, memberProfile, docResult] =
-      await Promise.all([
-        loadRecentMedicineIds(),
-        loadPatientAppointments(user?.id ?? null),
-        fetchHealthDocuments(user?.id ?? null, activeMemberId),
-        loadNotifications(),
-        loadNotificationPrefs(),
-        loadPatientProfile(
-          activeMemberId === 'self' ? displayName : activeMember.fullName,
-          activeMemberId
-        ),
-        fetchDoctorProfiles(),
-      ]);
+    const activeUid = user?.id ?? null;
+    if (!activeUid) {
+      setRecentMedIds([]);
+      setAppointments([]);
+      setRecentReports([]);
+      setActiveAllergies([]);
+      setNotifications([]);
+      setVerifiedDoctors([]);
+      setPillReminders([]);
+      setRefreshing(false);
+      return;
+    }
+
+    const [
+      medIds,
+      apts,
+      docs,
+      notifs,
+      prefs,
+      memberProfile,
+      docResult,
+      reminders,
+    ] = await Promise.all([
+      loadRecentMedicineIds(),
+      loadPatientAppointments(activeUid),
+      fetchHealthDocuments(activeUid, activeMemberId),
+      loadNotifications(),
+      loadNotificationPrefs(),
+      loadPatientProfile(
+        activeMemberId === 'self' ? displayName : activeMember.fullName,
+        activeMemberId,
+        activeUid
+      ),
+      fetchDoctorProfiles(),
+      loadPillReminders(activeMemberId, activeUid),
+    ]);
 
     setRecentMedIds(medIds);
     setAppointments(apts.filter((a) => a.status !== 'cancelled'));
-    setRecentReports(docs.slice(0, 2));
+    setRecentReports(docs.slice(0, 3));
     setActiveAllergies(
       activeMemberId === 'self' &&
         authProfile?.allergies &&
@@ -145,6 +168,7 @@ export default function PatientHomeScreen() {
     setNotifications(notifs);
     setNotifPrefs(prefs);
     setVerifiedDoctors(docResult.doctors);
+    setPillReminders(reminders);
     setRefreshing(false);
   }, [
     activeMemberId,
@@ -261,40 +285,76 @@ export default function PatientHomeScreen() {
 
   const quickActions = [
     {
-      title: 'Medicine Explorer',
-      icon: <Pill size={22} color={THEME_COLORS.primaryDark} />,
+      title: 'Medicine Guide',
+      subtitle: 'Salts & safety',
+      icon: <Pill size={21} color={THEME_COLORS.primaryDark} />,
       onPress: () => router.push('/(patient)/medicines'),
     },
     {
       title: 'Find Doctors',
-      icon: <Stethoscope size={22} color={THEME_COLORS.navy} />,
+      subtitle: 'Book & video',
+      icon: <Stethoscope size={21} color={THEME_COLORS.navy} />,
       onPress: () => router.push('/(patient)/doctors'),
     },
     {
       title: 'Health Vault',
-      icon: <FolderHeart size={22} color={THEME_COLORS.primaryDark} />,
+      subtitle: 'Reports & Rx',
+      icon: <FolderHeart size={21} color={THEME_COLORS.primaryDark} />,
       onPress: () => router.push('/(patient)/locker'),
     },
     {
-      title: 'Hospitals',
-      icon: <Building2 size={22} color={THEME_COLORS.navy} />,
-      onPress: () =>
-        router.push({
-          pathname: '/(patient)/doctors',
-          params: { disease: 'Heart' },
-        }),
-    },
-    {
-      title: 'My Appointments',
-      icon: <CalendarCheck2 size={22} color={THEME_COLORS.primaryDark} />,
-      onPress: () => router.push('/(patient)/appointments'),
-    },
-    {
-      title: 'Diagnostic Reports',
-      icon: <FileText size={22} color={THEME_COLORS.navy} />,
-      onPress: () => router.push('/(patient)/locker'),
+      title: 'Disease Guide',
+      subtitle: 'Care & symptoms',
+      icon: <Activity size={21} color={THEME_COLORS.navy} />,
+      onPress: () => router.push('/(patient)/diseases'),
     },
   ];
+
+  const recentTimelineItems = useMemo(() => {
+    const items: {
+      id: string;
+      kind: 'report' | 'medicine' | 'appointment';
+      title: string;
+      meta: string;
+      onPress: () => void;
+    }[] = [];
+
+    for (const doc of recentReports.slice(0, 2)) {
+      items.push({
+        id: `doc-${doc.id}`,
+        kind: 'report',
+        title: doc.title,
+        meta: `${doc.category} • ${formatReadableDate(doc.documentDate)}`,
+        onPress: () => router.push('/(patient)/locker'),
+      });
+    }
+
+    for (const apt of appointments.slice(0, 1)) {
+      items.push({
+        id: `apt-${apt.id}`,
+        kind: 'appointment',
+        title: `${apt.doctorName} (${apt.specialty})`,
+        meta: `${formatReadableDate(apt.appointmentDate)} • ${apt.timeSlot}`,
+        onPress: () => router.push('/(patient)/appointments'),
+      });
+    }
+
+    for (const med of recentMedicines.slice(0, 2)) {
+      items.push({
+        id: `med-${med.id}`,
+        kind: 'medicine',
+        title: med.brandName,
+        meta: `Viewed safety guide • ${med.genericSalt}`,
+        onPress: () =>
+          router.push({
+            pathname: '/(patient)/medicines',
+            params: { openId: med.id, q: med.brandName },
+          }),
+      });
+    }
+
+    return items.slice(0, 4);
+  }, [recentReports, appointments, recentMedicines, router]);
 
   async function handleOpenNotifications() {
     setNotifModalVisible(true);
@@ -322,7 +382,7 @@ export default function PatientHomeScreen() {
         />
       }
     >
-      {/* Top Header: MEDCHOICE Logo, Family Switcher, Greeting, Notifications & Profile Icons */}
+      {/* Top Header: MEDCHOICE Logo, Family Switcher, Greeting, Notifications & Settings Header Actions */}
       <View className="flex-row items-center justify-between gap-2 pb-1">
         <View className="flex-1 gap-1">
           <View className="flex-row items-center flex-wrap gap-2">
@@ -339,32 +399,76 @@ export default function PatientHomeScreen() {
             onPress={() => void handleOpenNotifications()}
             accessibilityRole="button"
             accessibilityLabel="Notifications"
-            className="w-12 h-12 rounded-2xl bg-surface border border-surface-border items-center justify-center relative"
+            className="w-11 h-11 rounded-2xl bg-surface border border-surface-border items-center justify-center relative"
           >
-            <Bell size={22} color={THEME_COLORS.navy} />
+            <Bell size={20} color={THEME_COLORS.navy} />
             {unreadCount > 0 ? (
-              <View className="w-3 h-3 rounded-full bg-soft-orange border border-white absolute top-2.5 right-2.5" />
+              <View className="w-2.5 h-2.5 rounded-full bg-soft-orange border border-white absolute top-2 right-2" />
             ) : null}
           </Pressable>
 
           <Pressable
             onPress={() => router.push('/(patient)/profile')}
             accessibilityRole="button"
-            accessibilityLabel="Patient Profile"
-            className="w-12 h-12 rounded-2xl bg-mint border border-primary-border items-center justify-center"
+            accessibilityLabel="Settings and Profile"
+            className="w-11 h-11 rounded-2xl bg-mint border border-primary-border items-center justify-center"
           >
-            <UserRound size={22} color={THEME_COLORS.navy} />
+            <Settings size={20} color={THEME_COLORS.navy} />
           </Pressable>
         </View>
       </View>
 
       {!isSupabaseConfigured ? (
-        <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl px-3.5 py-2 flex-row items-center justify-between">
-          <Text className="text-base font-medium text-soft-orange-text flex-1">
-            Add real EXPO_PUBLIC_SUPABASE_ANON_KEY in .env to enable live sync • Viewing {activeMember.label} ({activeMember.fullName})
-          </Text>
-        </View>
+        <WarningBanner
+          tone="offline"
+          title="Live Cloud Sync Paused"
+          message={`Viewing cached profile for ${activeMember.label} (${activeMember.fullName}).`}
+        />
       ) : null}
+
+      {/* Prominent Emergency SOS Medical Card at Top */}
+      {isSuperAdmin ? (
+        <Pressable
+          onPress={async () => {
+            await setAdminPreviewRole(null);
+            router.replace('/(admin)/dashboard');
+          }}
+          className="bg-navy rounded-xl px-3.5 py-2.5 flex-row items-center justify-between"
+        >
+          <Text className="text-base font-semibold text-white">
+            Super-Admin Previewing Patient App
+          </Text>
+          <Text className="text-base font-bold text-primary">
+            Back to Admin
+          </Text>
+        </Pressable>
+      ) : null}
+
+      <Pressable
+        onPress={() => setEmergencyVisible(true)}
+        accessibilityRole="button"
+        accessibilityLabel="Open Emergency Medical Card"
+        className={`${
+          seniorMode ? 'min-h-[60px]' : 'min-h-[54px]'
+        } bg-allergy-bg border-2 border-allergy-border rounded-2xl px-4 py-3 flex-row items-center justify-between gap-3 active:opacity-90`}
+      >
+        <View className="flex-row items-center gap-3 flex-1">
+          <View className="w-10 h-10 rounded-xl bg-allergy-text items-center justify-center">
+            <ShieldAlert size={21} color="#FFFFFF" />
+          </View>
+          <View className="flex-1">
+            <Text className="text-lg font-extrabold text-allergy-text">
+              Emergency Medical Card
+            </Text>
+            <Text className="text-base font-medium text-allergy-text">
+              {activeMember.label} • Blood{' '}
+              {activeMember.bloodGroup || 'Not provided'} •{' '}
+              {activeAllergies.length} Allergies
+            </Text>
+          </View>
+        </View>
+        <ChevronRight size={22} color={THEME_COLORS.warningText} />
+      </Pressable>
 
       {/* Live Video Room Joined Banner */}
       {(() => {
@@ -434,56 +538,12 @@ export default function PatientHomeScreen() {
         </Pressable>
       </View>
 
-      {/* High-Contrast Emergency SOS Medical Card Quick Action */}
-      {isSuperAdmin ? (
-        <Pressable
-          onPress={async () => {
-            await setAdminPreviewRole(null);
-            router.replace('/(admin)/dashboard');
-          }}
-          className="bg-navy rounded-xl px-3.5 py-2.5 flex-row items-center justify-between"
-        >
-          <Text className="text-base font-semibold text-white">
-            Super-Admin Previewing Patient App
-          </Text>
-          <Text className="text-base font-bold text-primary">
-            Back to Admin
-          </Text>
-        </Pressable>
-      ) : null}
-
-      <Pressable
-        onPress={() => setEmergencyVisible(true)}
-        accessibilityRole="button"
-        accessibilityLabel="Open Emergency Medical Card"
-        className={`${
-          seniorMode ? 'min-h-[60px]' : 'min-h-[54px]'
-        } bg-allergy-bg border-2 border-allergy-border rounded-2xl px-4 py-3 flex-row items-center justify-between gap-3 active:opacity-90`}
-      >
-        <View className="flex-row items-center gap-3 flex-1">
-          <View className="w-10 h-10 rounded-xl bg-allergy-text items-center justify-center">
-            <ShieldAlert size={21} color="#FFFFFF" />
-          </View>
-          <View className="flex-1">
-            <Text className="text-lg font-extrabold text-allergy-text">
-              Emergency Medical Card
-            </Text>
-            <Text className="text-base font-medium text-allergy-text">
-              {activeMember.label} • Blood {activeMember.bloodGroup} •{' '}
-              {activeAllergies.length} Allergies
-            </Text>
-          </View>
-        </View>
-        <ChevronRight size={22} color={THEME_COLORS.warningText} />
-      </Pressable>
-
       {/* Instant Unified Search Dropdown */}
       {unifiedResults ? (
-        <SurfaceCard className="gap-3">
-          <Text className="text-base font-bold text-navy">
-            Instant Matches for &ldquo;{searchQuery.trim()}&rdquo;
-          </Text>
-
+        <AppCard level="primary">
+          <SectionHeader
+            title={`Instant Matches for "${searchQuery.trim()}"`}
+          />
           {unifiedResults.medicines.map((med) => (
             <Pressable
               key={med.id}
@@ -499,7 +559,7 @@ export default function PatientHomeScreen() {
                 <Text className="text-base font-bold text-navy">
                   Medicine: {med.brandName}
                 </Text>
-                <Text className="text-base text-primary-dark">
+                <Text className="text-sm text-primary-dark">
                   {med.genericSalt}
                 </Text>
               </View>
@@ -522,7 +582,7 @@ export default function PatientHomeScreen() {
                 <Text className="text-base font-bold text-navy">
                   Condition: {dis.name}
                 </Text>
-                <Text className="text-base text-slate-600" numberOfLines={1}>
+                <Text className="text-sm text-slate-600" numberOfLines={1}>
                   {dis.overview}
                 </Text>
               </View>
@@ -545,7 +605,7 @@ export default function PatientHomeScreen() {
                 <Text className="text-base font-bold text-navy">
                   Doctor: {doc.name}
                 </Text>
-                <Text className="text-base text-slate-600">
+                <Text className="text-sm text-slate-600">
                   {doc.specialty} • {doc.clinicName}
                 </Text>
               </View>
@@ -560,266 +620,165 @@ export default function PatientHomeScreen() {
               No direct matches found. Try &ldquo;Dolo&rdquo;, &ldquo;Acidity&rdquo;, or &ldquo;Cardiology&rdquo;.
             </Text>
           ) : null}
-        </SurfaceCard>
+        </AppCard>
       ) : null}
 
-      {/* Featured Hero Card: Understand Your Medicines */}
-      <View className="bg-navy rounded-2xl p-5 gap-3">
-        <View className="flex-row items-center gap-2 self-start bg-white/15 px-3 py-1 rounded-full">
-          <Sparkles size={15} color="#16C6B1" />
-          <Text className="text-base font-semibold text-mint">
-            Primary Feature
-          </Text>
-        </View>
-
-        <Text className="text-2xl font-bold text-white tracking-tight">
-          Understand Your Medicines
-        </Text>
-        <Text
-          className={`${
-            seniorMode ? 'text-[20px] leading-7' : 'text-base leading-6'
-          } text-slate-200`}
-        >
-          Know what you take. Understand how it works.
-        </Text>
-
-        <PrimaryButton
-          label="Explore Medicines"
-          variant="primary"
-          icon={<Pill size={20} color={THEME_COLORS.navy} />}
-          onPress={() => router.push('/(patient)/medicines')}
-        />
-      </View>
-
-      {/* Quick Access 2x3 Grid */}
+      {/* Quick Access 2x2 Primary Actions */}
       <View className="gap-2.5">
-        <Text className="text-lg font-bold text-navy">Quick Access</Text>
+        <SectionHeader title="Quick Actions" />
         <View className="flex-row flex-wrap gap-2.5">
           {quickActions.map((tile) => (
             <Pressable
               key={tile.title}
               onPress={tile.onPress}
               style={{ width: '48.5%' }}
-              className="bg-surface border border-surface-border rounded-2xl p-3.5 gap-2.5 active:bg-slate-50"
+              className="bg-surface border border-surface-border rounded-2xl p-3.5 gap-2 active:bg-slate-50"
             >
               <View className="w-11 h-11 rounded-xl bg-mint border border-primary-border items-center justify-center">
                 {tile.icon}
               </View>
-              <Text className="text-base font-bold text-navy leading-5">
-                {tile.title}
-              </Text>
+              <View>
+                <Text className="text-base font-bold text-[#0F294A] leading-5">
+                  {tile.title}
+                </Text>
+                <Text className="text-xs font-medium text-slate-500 mt-0.5">
+                  {tile.subtitle}
+                </Text>
+              </View>
             </Pressable>
           ))}
         </View>
       </View>
 
-      {/* Recently Viewed Medicines */}
-      <SurfaceCard className="gap-3">
-        <View className="flex-row items-center justify-between">
-          <Text className="text-lg font-bold text-navy">
-            Recently Viewed Medicines
-          </Text>
-          <Pressable onPress={() => router.push('/(patient)/medicines')}>
-            <Text className="text-base font-semibold text-primary-dark">
-              See All
-            </Text>
-          </Pressable>
-        </View>
+      {/* Consolidated Upcoming Appointment & Daily Pill Reminders Summary */}
+      <AppCard level="primary">
+        <SectionHeader
+          title="Upcoming Appointment & Reminders"
+          actionLabel="Manage"
+          onActionPress={() => router.push('/(patient)/appointments')}
+        />
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerClassName="flex-row gap-2.5"
-        >
-          {recentMedicines.map((med) => (
-            <Pressable
-              key={med.id}
-              onPress={() =>
-                router.push({
-                  pathname: '/(patient)/medicines',
-                  params: { openId: med.id, q: med.brandName },
-                })
-              }
-              className="w-48 bg-canvas border border-surface-border rounded-xl p-3 gap-1.5"
-            >
-              <Text className="text-base font-bold text-navy" numberOfLines={1}>
-                {med.brandName}
+        {appointments.length > 0 ? (
+          <View className="bg-mint border border-primary-border rounded-xl p-3 gap-1.5">
+            <View className="flex-row items-center justify-between gap-2">
+              <Text className="text-base font-bold text-[#0F294A] flex-1">
+                {appointments[0].doctorName} ({appointments[0].specialty})
               </Text>
-              <Text className="text-base text-slate-600" numberOfLines={1}>
-                {med.genericSalt}
+              <StatusBadge
+                label={
+                  appointments[0].visitType === 'video' ? 'Video Call' : 'Clinic'
+                }
+                variant="verified"
+              />
+            </View>
+            <Text className="text-sm font-semibold text-[#0D9488]">
+              {formatReadableDate(appointments[0].appointmentDate)} •{' '}
+              {appointments[0].timeSlot}
+              {appointments[0].tokenNumber
+                ? ` • Token #${appointments[0].tokenNumber}`
+                : ''}
+            </Text>
+          </View>
+        ) : (
+          <View className="bg-canvas border border-surface-border rounded-xl p-3">
+            <Text className="text-base text-slate-600">
+              No upcoming visits scheduled. Tap Find Doctors to book a video or clinic slot.
+            </Text>
+          </View>
+        )}
+
+        <View className="bg-canvas border border-surface-border rounded-xl p-3 gap-1.5">
+          <View className="flex-row items-center justify-between gap-2">
+            <View className="flex-row items-center gap-2">
+              <AlarmClock size={17} color="#0D9488" />
+              <Text className="text-sm font-bold text-[#0F294A]">
+                Daily Pill Reminders ({pillReminders.length})
+              </Text>
+            </View>
+            <Pressable onPress={() => router.push('/(patient)/medicines')}>
+              <Text className="text-sm font-bold text-[#0D9488]">
+                Set Reminder
               </Text>
             </Pressable>
-          ))}
-        </ScrollView>
-      </SurfaceCard>
+          </View>
 
-      {/* Popular Medicine Searches */}
-      <SurfaceCard className="gap-2.5">
-        <Text className="text-lg font-bold text-navy">
-          Popular Medicine Searches
-        </Text>
-        <View className="flex-row flex-wrap gap-2">
+          {pillReminders.length > 0 ? (
+            pillReminders.slice(0, 2).map((rem) => (
+              <Text key={rem.id} className="text-sm text-ink">
+                • <Text className="font-bold">{rem.medicineName}</Text> —{' '}
+                {rem.timesOfDay.join(', ')} ({rem.foodTiming})
+              </Text>
+            ))
+          ) : (
+            <Text className="text-sm text-slate-500">
+              No active pill reminders for {activeMember.label} yet.
+            </Text>
+          )}
+        </View>
+      </AppCard>
+
+      {/* Concise Recent Activity Timeline */}
+      <AppCard level="primary">
+        <SectionHeader
+          title="Recent Activity Timeline"
+          subtitle="Latest reports, visits & medicine safety lookups"
+          actionLabel="Open Vault"
+          onActionPress={() => router.push('/(patient)/locker')}
+        />
+
+        {recentTimelineItems.length === 0 ? (
+          <EmptyState
+            icon={<Clock3 size={24} color="#0D9488" />}
+            title="No Recent Activity Yet"
+            description="Search any medicine, upload a lab report, or book a verified doctor to build your care timeline."
+            actionLabel="Explore Medicines"
+            onActionPress={() => router.push('/(patient)/medicines')}
+          />
+        ) : (
+          <View className="gap-2">
+            {recentTimelineItems.map((entry) => (
+              <Pressable
+                key={entry.id}
+                onPress={entry.onPress}
+                className="bg-canvas border border-surface-border rounded-xl p-3 flex-row items-center justify-between gap-2.5 active:bg-slate-100"
+              >
+                <View className="w-9 h-9 rounded-lg bg-mint border border-primary-border items-center justify-center">
+                  {entry.kind === 'report' ? (
+                    <FileText size={17} color="#0F294A" />
+                  ) : entry.kind === 'appointment' ? (
+                    <Stethoscope size={17} color="#0F294A" />
+                  ) : (
+                    <Pill size={17} color="#0D9488" />
+                  )}
+                </View>
+                <View className="flex-1">
+                  <Text className="text-base font-bold text-[#0F294A]" numberOfLines={1}>
+                    {entry.title}
+                  </Text>
+                  <Text className="text-sm text-slate-600" numberOfLines={1}>
+                    {entry.meta}
+                  </Text>
+                </View>
+                <ChevronRight size={18} color={THEME_COLORS.textMuted} />
+              </Pressable>
+            ))}
+          </View>
+        )}
+
+        <View className="flex-row flex-wrap gap-2 pt-1">
           {POPULAR_SEARCHES.map((term) => (
             <Pressable
               key={term}
               onPress={() => setSearchQuery(term)}
-              className="min-h-[42px] bg-mint border border-primary-border px-3.5 rounded-full items-center justify-center"
+              className="min-h-[38px] bg-mint border border-primary-border px-3 rounded-full items-center justify-center"
             >
-              <Text className="text-base font-semibold text-navy">{term}</Text>
+              <Text className="text-sm font-semibold text-[#0F294A]">
+                Try: {term}
+              </Text>
             </Pressable>
           ))}
         </View>
-      </SurfaceCard>
-
-      {/* Recommended Medical Specialists */}
-      <SurfaceCard className="gap-3">
-        <View className="flex-row items-center justify-between">
-          <Text className="text-lg font-bold text-navy">
-            Recommended Specialists
-          </Text>
-          <Pressable onPress={() => router.push('/(patient)/doctors')}>
-            <Text className="text-base font-semibold text-primary-dark">
-              Browse
-            </Text>
-          </Pressable>
-        </View>
-
-        {verifiedDoctors.slice(0, 2).map((doc) => (
-          <Pressable
-            key={doc.id}
-            onPress={() =>
-              router.push({
-                pathname: '/(patient)/doctor/[id]',
-                params: { id: doc.id },
-              })
-            }
-            className="bg-canvas border border-surface-border rounded-xl p-3 flex-row items-center justify-between gap-3"
-          >
-            <View className="flex-1">
-              <Text className="text-base font-bold text-navy">{doc.name}</Text>
-              <Text className="text-base text-slate-600">
-                {doc.specialty} • ₹{doc.consultationFee}
-              </Text>
-            </View>
-            <View className="flex-row items-center gap-1 bg-soft-orange-bg px-2.5 py-1 rounded-full">
-              <Star size={14} color="#D97706" fill="#F59E0B" />
-              <Text className="text-base font-bold text-navy">
-                {doc.rating.toFixed(1)}
-              </Text>
-            </View>
-          </Pressable>
-        ))}
-      </SurfaceCard>
-
-      {/* Upcoming Appointments */}
-      <SurfaceCard className="gap-3">
-        <View className="flex-row items-center justify-between">
-          <Text className="text-lg font-bold text-navy">
-            Upcoming Appointments
-          </Text>
-          <Pressable onPress={() => router.push('/(patient)/appointments')}>
-            <Text className="text-base font-semibold text-primary-dark">
-              Manage
-            </Text>
-          </Pressable>
-        </View>
-
-        {appointments.length > 0 ? (
-          appointments.slice(0, 2).map((apt) => (
-            <View
-              key={apt.id}
-              className="bg-mint border border-primary-border rounded-xl p-3 gap-1"
-            >
-              <Text className="text-base font-bold text-navy">
-                {apt.doctorName} ({apt.specialty})
-              </Text>
-              <Text className="text-base text-primary-dark">
-                {formatReadableDate(apt.appointmentDate)} • {apt.timeSlot} •{' '}
-                {apt.status.toUpperCase()}
-              </Text>
-            </View>
-          ))
-        ) : (
-          <Text className="text-base text-slate-600">
-            No upcoming appointments booked. Tap Find Doctors to schedule a visit.
-          </Text>
-        )}
-      </SurfaceCard>
-
-      {/* Recently Uploaded Reports */}
-      <SurfaceCard className="gap-3">
-        <View className="flex-row items-center justify-between">
-          <Text className="text-lg font-bold text-navy">
-            Recently Uploaded Reports
-          </Text>
-          <Pressable onPress={() => router.push('/(patient)/locker')}>
-            <Text className="text-base font-semibold text-primary-dark">
-              Open Vault
-            </Text>
-          </Pressable>
-        </View>
-
-        {recentReports.map((doc) => (
-          <Pressable
-            key={doc.id}
-            onPress={() => router.push('/(patient)/locker')}
-            className="bg-canvas border border-surface-border rounded-xl p-3 flex-row items-center justify-between gap-2"
-          >
-            <View className="flex-1">
-              <Text className="text-base font-bold text-navy" numberOfLines={1}>
-                {doc.title}
-              </Text>
-              <Text className="text-base text-slate-600">
-                {doc.issuerName} • {formatReadableDate(doc.documentDate)}
-              </Text>
-            </View>
-            <ChevronRight size={20} color={THEME_COLORS.textMuted} />
-          </Pressable>
-        ))}
-      </SurfaceCard>
-
-      {/* Health Information & Educational Articles (Disease Explorer) */}
-      <SurfaceCard className="gap-3">
-        <View className="flex-row items-center justify-between">
-          <View className="flex-row items-center gap-2">
-            <BookOpen size={20} color={THEME_COLORS.navy} />
-            <Text className="text-lg font-bold text-navy">
-              Health &amp; Disease Guides
-            </Text>
-          </View>
-          <Pressable onPress={() => router.push('/(patient)/diseases')}>
-            <Text className="text-base font-semibold text-primary-dark">
-              Explore All
-            </Text>
-          </Pressable>
-        </View>
-
-        {FALLBACK_DISEASES.slice(0, 2).map((disease) => (
-          <Pressable
-            key={disease.id}
-            onPress={() =>
-              router.push({
-                pathname: '/(patient)/disease/[id]',
-                params: { id: disease.id },
-              })
-            }
-            className="bg-canvas border border-surface-border rounded-xl p-3.5 flex-row items-center justify-between gap-3"
-          >
-            <View className="flex-row items-center gap-2.5 flex-1">
-              <Activity size={20} color={THEME_COLORS.primaryDark} />
-              <View className="flex-1">
-                <Text className="text-base font-bold text-navy">
-                  {disease.name}
-                </Text>
-                <Text className="text-base text-slate-600" numberOfLines={1}>
-                  {disease.overview}
-                </Text>
-              </View>
-            </View>
-            <ChevronRight size={20} color={THEME_COLORS.textMuted} />
-          </Pressable>
-        ))}
-      </SurfaceCard>
+      </AppCard>
 
       {/* Notifications & Preferences Modal */}
       <Modal

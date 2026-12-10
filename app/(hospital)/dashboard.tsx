@@ -262,7 +262,7 @@ export default function HospitalDashboardScreen() {
         </View>
 
         <FormField
-          label="Report Title (for Patient Aarav Sharma)"
+          label="Report Title"
           placeholder="e.g., Lipid Profile & Liver Function Panel"
           value={reportTitle}
           onChangeText={(v) => {

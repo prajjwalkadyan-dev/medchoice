@@ -25,7 +25,6 @@ import {
 } from '@/components/carevault-ui';
 import { MedchoiceLogo } from '@/components/medchoice-logo';
 import { useAuth } from '@/context/auth-context';
-import { SUPER_ADMIN_EMAIL } from '../../services/supabase';
 
 export default function PatientLoginScreen() {
   const router = useRouter();
@@ -58,7 +57,7 @@ export default function PatientLoginScreen() {
   // 1-Step First-Time Profile Onboarding
   const [fullName, setFullName] = useState(profile?.full_name ?? '');
   const [age, setAge] = useState(profile?.age ? String(profile.age) : '');
-  const [bloodGroup, setBloodGroup] = useState(profile?.blood_group || 'O+');
+  const [bloodGroup, setBloodGroup] = useState(profile?.blood_group ?? '');
   const [allergiesText, setAllergiesText] = useState(
     profile?.allergies?.join(', ') ?? ''
   );
@@ -102,7 +101,7 @@ export default function PatientLoginScreen() {
     }
 
     setSubmitting(true);
-    const res = await requestEmailOtp(trimmedEmail, 'patient');
+    const res = await requestEmailOtp(trimmedEmail);
     setSubmitting(false);
 
     if (!res.ok) {
@@ -159,7 +158,7 @@ export default function PatientLoginScreen() {
 
     setSubmitting(true);
     const cleanEmail = email.trim().toLowerCase();
-    const res = await verifyEmailOtp(cleanEmail, code, 'patient');
+    const res = await verifyEmailOtp(cleanEmail, code);
     setSubmitting(false);
 
     if (!res.ok) {
@@ -170,23 +169,17 @@ export default function PatientLoginScreen() {
       return;
     }
 
-    if (
-      cleanEmail === SUPER_ADMIN_EMAIL ||
-      res.profile?.role === 'admin'
-    ) {
+    if (res.profile?.role === 'admin') {
       router.replace('/(admin)/dashboard');
       return;
     }
 
     if (
       res.profile?.role === 'doctor' ||
-      res.profile?.role === 'clinic'
+      res.profile?.role === 'clinic' ||
+      res.doctorApplication
     ) {
-      if (!res.doctorApplication) {
-        router.replace('/(auth)/doctor-signup');
-      } else {
-        router.replace('/(doctor)/appointments');
-      }
+      router.replace('/(doctor)/appointments');
       return;
     }
 
@@ -221,11 +214,10 @@ export default function PatientLoginScreen() {
     const result = await updateUserProfile({
       full_name: fullName.trim(),
       age: Number.isFinite(parsedAge) ? parsedAge : null,
-      blood_group: bloodGroup.trim() || 'O+',
+      blood_group: bloodGroup.trim(),
       allergies,
       chronic_conditions: chronicConditions,
       emergency_contact: emergencyContact.trim(),
-      role: 'patient',
     });
 
     setSubmitting(false);
@@ -392,7 +384,7 @@ export default function PatientLoginScreen() {
         <SurfaceCard className="gap-4">
           <FormField
             label="Full Name *"
-            placeholder="e.g., Aarav Sharma"
+            placeholder="Enter your full name"
             value={fullName}
             onChangeText={setFullName}
             leftIcon={<UserRound size={20} color={THEME_COLORS.textMuted} />}
@@ -403,15 +395,15 @@ export default function PatientLoginScreen() {
               <FormField
                 label="Age"
                 keyboardType="numeric"
-                placeholder="34"
+                placeholder="e.g., 34"
                 value={age}
                 onChangeText={setAge}
               />
             </View>
             <View className="flex-1">
               <FormField
-                label="Blood Group"
-                placeholder="O+"
+                label="Blood Group (Optional)"
+                placeholder="e.g., A+, B+, O-"
                 value={bloodGroup}
                 onChangeText={setBloodGroup}
                 leftIcon={
@@ -441,7 +433,7 @@ export default function PatientLoginScreen() {
 
           <FormField
             label="Emergency Contact"
-            placeholder="e.g., Ananya Sharma • +91 98200 11223"
+            placeholder="Name & phone number (e.g., +91 ...)"
             value={emergencyContact}
             onChangeText={setEmergencyContact}
             leftIcon={<PhoneCall size={18} color={THEME_COLORS.primaryDark} />}

@@ -2,10 +2,10 @@ import { createClient } from '@supabase/supabase-js';
 import * as SecureStore from 'expo-secure-store';
 import { AppState, Platform } from 'react-native';
 
-export const SUPER_ADMIN_EMAIL = 'prajjwalkadyan@gmail.com';
 export const DOCTOR_CREDENTIALS_BUCKET = 'doctor-credentials';
-export const HEALTH_RECORDS_BUCKET = 'health-records';
+export const HEALTH_RECORDS_BUCKET = 'medical-records';
 export const PRESCRIPTION_FILES_BUCKET = 'prescription-files';
+export const DEFAULT_SIGNED_URL_TTL_SECONDS = 900;
 
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL?.trim() ?? '';
 const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY?.trim() ?? '';
@@ -155,6 +155,9 @@ export function registerSupabaseAppStateListener(): () => void {
   };
 }
 
-export function isSuperAdminEmail(email?: string | null): boolean {
-  return (email ?? '').trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+export function isAdminAccount(
+  profileRole?: string | null,
+  appMetadata?: Record<string, unknown> | null
+): boolean {
+  return profileRole === 'admin' || appMetadata?.role === 'admin';
 }

@@ -15,7 +15,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react-native';
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -42,11 +42,49 @@ import {
   useAuth,
 } from '@/context/auth-context';
 import { buildGoogleMapsDirectionsUrl } from '@/lib/doctors';
+import { resolveSignedStorageUrl } from '@/lib/health-locker';
 import { FALLBACK_MEDICINES } from '@/lib/medicines';
+import { DOCTOR_CREDENTIALS_BUCKET } from '@/lib/supabase';
 import {
   fetchAllDoctorApplications,
   reviewDoctorApplication,
 } from '../../services/ecosystem-store';
+
+function SignedCredentialThumb({ pathOrUrl }: { pathOrUrl: string }) {
+  const [uri, setUri] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void resolveSignedStorageUrl(pathOrUrl, {
+      bucket: DOCTOR_CREDENTIALS_BUCKET,
+      logView: false,
+    }).then((signed) => {
+      if (active) setUri(signed);
+    });
+    return () => {
+      active = false;
+    };
+  }, [pathOrUrl]);
+
+  if (!uri) {
+    return (
+      <View
+        style={{ width: '100%', height: 84, borderRadius: 8 }}
+        className="bg-slate-100 items-center justify-center"
+      >
+        <ActivityIndicator size="small" color={THEME_COLORS.navy} />
+      </View>
+    );
+  }
+
+  return (
+    <Image
+      source={{ uri }}
+      style={{ width: '100%', height: 84, borderRadius: 8 }}
+      resizeMode="cover"
+    />
+  );
+}
 
 export default function AdminDashboardScreen() {
   const router = useRouter();
@@ -280,19 +318,32 @@ export default function AdminDashboardScreen() {
                 <View className="flex-row gap-2.5">
                   {app.degree_cert_url ? (
                     <Pressable
-                      onPress={() =>
-                        setPreviewDoc({
-                          title: `${app.full_name} — Degree Certificate`,
-                          url: app.degree_cert_url!,
-                        })
-                      }
+                      onPress={async () => {
+                        const signed = await resolveSignedStorageUrl(
+                          app.degree_cert_url,
+                          {
+                            bucket: DOCTOR_CREDENTIALS_BUCKET,
+                            recordId: app.id,
+                            patientId: app.user_id,
+                            actorId: session?.user?.id ?? null,
+                            logView: true,
+                          }
+                        );
+                        if (signed) {
+                          setPreviewDoc({
+                            title: `${app.full_name} — Degree Certificate`,
+                            url: signed,
+                          });
+                        } else {
+                          Alert.alert(
+                            'Unavailable',
+                            'Could not generate temporary view link for this credential.'
+                          );
+                        }
+                      }}
                       className="flex-1 bg-surface border border-surface-border rounded-xl p-2 gap-1.5"
                     >
-                      <Image
-                        source={{ uri: app.degree_cert_url }}
-                        style={{ width: '100%', height: 84, borderRadius: 8 }}
-                        resizeMode="cover"
-                      />
+                      <SignedCredentialThumb pathOrUrl={app.degree_cert_url} />
                       <View className="flex-row items-center justify-center gap-1">
                         <Eye size={15} color={THEME_COLORS.primaryDark} />
                         <Text className="text-base font-semibold text-primary-dark">
@@ -304,19 +355,32 @@ export default function AdminDashboardScreen() {
 
                   {app.gov_id_url ? (
                     <Pressable
-                      onPress={() =>
-                        setPreviewDoc({
-                          title: `${app.full_name} — Government ID`,
-                          url: app.gov_id_url!,
-                        })
-                      }
+                      onPress={async () => {
+                        const signed = await resolveSignedStorageUrl(
+                          app.gov_id_url,
+                          {
+                            bucket: DOCTOR_CREDENTIALS_BUCKET,
+                            recordId: app.id,
+                            patientId: app.user_id,
+                            actorId: session?.user?.id ?? null,
+                            logView: true,
+                          }
+                        );
+                        if (signed) {
+                          setPreviewDoc({
+                            title: `${app.full_name} — Government ID`,
+                            url: signed,
+                          });
+                        } else {
+                          Alert.alert(
+                            'Unavailable',
+                            'Could not generate temporary view link for this document.'
+                          );
+                        }
+                      }}
                       className="flex-1 bg-surface border border-surface-border rounded-xl p-2 gap-1.5"
                     >
-                      <Image
-                        source={{ uri: app.gov_id_url }}
-                        style={{ width: '100%', height: 84, borderRadius: 8 }}
-                        resizeMode="cover"
-                      />
+                      <SignedCredentialThumb pathOrUrl={app.gov_id_url} />
                       <View className="flex-row items-center justify-center gap-1">
                         <Eye size={15} color={THEME_COLORS.primaryDark} />
                         <Text className="text-base font-semibold text-primary-dark">

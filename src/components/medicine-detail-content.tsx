@@ -17,15 +17,37 @@ import {
   findAllergyConflictsForMedicine,
   type Medicine,
 } from '@/lib/medicines';
+import { getSameSaltAlternatives } from '../../services/medicine-search-engine';
 
 interface MedicineDetailContentProps {
   medicine: Medicine;
   patientAllergies?: string[];
+  showAlternatives?: boolean;
+}
+
+function extractStrengthFromSalt(saltText: string): string {
+  const match = saltText.match(
+    /\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%)(?:\s*(?:\+|\/)\s*\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%))?/i
+  );
+  return match ? match[0].trim() : 'See pack label';
+}
+
+function stripStrengthFromText(text: string): string {
+  const cleaned = text
+    .replace(
+      /\b\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%)(?:\s*(?:\+|\/)\s*\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|%))?/gi,
+      ''
+    )
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\(\s*\)/g, '')
+    .trim();
+  return cleaned || text;
 }
 
 export function MedicineDetailContent({
   medicine,
   patientAllergies = [],
+  showAlternatives = true,
 }: MedicineDetailContentProps) {
   const family = useOptionalFamily();
   const seniorMode = Boolean(family?.seniorMode);
@@ -38,6 +60,12 @@ export function MedicineDetailContent({
     medicine,
     patientAllergies
   );
+  const displayBrand = stripStrengthFromText(medicine.brandName);
+  const displaySalt = stripStrengthFromText(medicine.genericSalt);
+  const displayStrength = extractStrengthFromSalt(
+    `${medicine.genericSalt} ${medicine.brandName}`
+  );
+  const alternatives = showAlternatives ? getSameSaltAlternatives(medicine) : [];
 
   return (
     <View className="gap-3">
@@ -56,18 +84,18 @@ export function MedicineDetailContent({
         </View>
       ) : null}
 
-      {/* Header + 9. Prescription Information + 10. Medical Disclaimer */}
+      {/* Header + Separated Identity Fields + Disclaimer */}
       <SurfaceCard className="gap-3">
         <View className="flex-row items-start justify-between gap-3">
           <View className="flex-1">
-            <Text className="text-2xl font-bold text-navy tracking-tight">
-              {medicine.brandName}
+            <Text className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              Brand Name
             </Text>
-            <Text className={`font-medium text-ink mt-0.5 ${pointerTextClass}`}>
-              Generic: {medicine.genericSalt}
+            <Text className="text-2xl font-bold text-navy tracking-tight mt-0.5">
+              {displayBrand}
             </Text>
-            <Text className={`text-slate-600 mt-0.5 ${pointerTextClass}`}>
-              Form: {medicine.dosageForm} • Manufacturer: {medicine.manufacturer}
+            <Text className="text-sm text-slate-600 mt-0.5">
+              Manufacturer: {medicine.manufacturer}
             </Text>
           </View>
 
@@ -79,11 +107,40 @@ export function MedicineDetailContent({
             }`}
           >
             <Text
-              className={`text-base font-semibold ${
+              className={`text-sm font-bold ${
                 isOtc ? 'text-primary-dark' : 'text-soft-orange-text'
               }`}
             >
-              {medicine.prescriptionType}
+              {isOtc ? 'OTC' : 'Rx Required'}
+            </Text>
+          </View>
+        </View>
+
+        <View className="flex-row flex-wrap gap-2">
+          <View className="flex-1 min-w-[46%] bg-canvas border border-surface-border rounded-xl p-2.5 gap-0.5">
+            <Text className="text-xs font-bold text-slate-500">Generic Salt</Text>
+            <Text className="text-sm font-bold text-navy mt-0.5">
+              {displaySalt}
+            </Text>
+          </View>
+          <View className="flex-1 min-w-[46%] bg-canvas border border-surface-border rounded-xl p-2.5 gap-0.5">
+            <Text className="text-xs font-bold text-slate-500">Strength</Text>
+            <Text className="text-sm font-bold text-navy mt-0.5">
+              {displayStrength}
+            </Text>
+          </View>
+          <View className="flex-1 min-w-[46%] bg-canvas border border-surface-border rounded-xl p-2.5 gap-0.5">
+            <Text className="text-xs font-bold text-slate-500">Formulation</Text>
+            <Text className="text-sm font-bold text-navy mt-0.5">
+              {medicine.dosageForm}
+            </Text>
+          </View>
+          <View className="flex-1 min-w-[46%] bg-canvas border border-surface-border rounded-xl p-2.5 gap-0.5">
+            <Text className="text-xs font-bold text-slate-500">
+              Rx / OTC Status
+            </Text>
+            <Text className="text-sm font-bold text-navy mt-0.5">
+              {isOtc ? 'OTC — Over-the-Counter' : 'Rx — Prescription Required'}
             </Text>
           </View>
         </View>
@@ -91,7 +148,7 @@ export function MedicineDetailContent({
         <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl p-3 flex-row items-start gap-2.5">
           <ShieldAlert size={18} color={THEME_COLORS.softOrangeText} />
           <Text className={`flex-1 text-soft-orange-text ${pointerTextClass}`}>
-            Medical Disclaimer: Educational information only — does not replace a doctor&apos;s prescription or consultation. ({medicine.verifiedLabel})
+            Clinical Guidance: Educational medicine information only — does not replace a doctor&apos;s or pharmacist&apos;s advice.
           </Text>
         </View>
       </SurfaceCard>
@@ -232,6 +289,53 @@ export function MedicineDetailContent({
             • {item}
           </Text>
         ))}
+      </SurfaceCard>
+
+      {/* 9. Generic & Branded Alternatives Comparison */}
+      {alternatives.length > 0 ? (
+        <SurfaceCard className="gap-2.5">
+          <Text className="text-lg font-bold text-navy">
+            9. Generic & Branded Alternatives
+          </Text>
+          <View className="gap-2">
+            {alternatives.map((alt) => (
+              <View
+                key={alt.id}
+                className="bg-canvas border border-surface-border rounded-xl p-3 flex-row items-center justify-between gap-2"
+              >
+                <View className="flex-1">
+                  <Text className="text-base font-bold text-navy">
+                    {alt.brandName}
+                  </Text>
+                  <Text className="text-sm text-slate-600 mt-0.5">
+                    {alt.saltAndStrength} • {alt.manufacturer}
+                  </Text>
+                </View>
+                <View className="bg-mint border border-primary-border px-2.5 py-1 rounded-full">
+                  <Text className="text-xs font-extrabold text-primary-dark">
+                    ~₹{alt.approxMrp}
+                  </Text>
+                </View>
+              </View>
+            ))}
+          </View>
+          <Text className="text-xs font-semibold text-soft-orange-text leading-5">
+            Confirm any generic or brand substitution with your prescribing doctor or licensed pharmacist.
+          </Text>
+        </SurfaceCard>
+      ) : null}
+
+      {/* 10. Data Source & Last Updated Metadata Footer */}
+      <SurfaceCard className="bg-canvas border-surface-border gap-1.5">
+        <Text className="text-xs font-bold text-navy">
+          Data Source & Clinical Governance
+        </Text>
+        <Text className="text-xs text-slate-600 leading-5">
+          Source: {medicine.verifiedLabel || 'MEDCHOICE Verified Medicine Catalog'} • Last Updated: 2026-12-10
+        </Text>
+        <Text className="text-xs text-slate-500 leading-5">
+          Medicine information does not replace a doctor&apos;s or pharmacist&apos;s advice.
+        </Text>
       </SurfaceCard>
     </View>
   );

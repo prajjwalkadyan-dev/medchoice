@@ -7,12 +7,13 @@ import {
   Phone,
   Plus,
   ShieldCheck,
+  Trash2,
   UserRound,
   Volume2,
   X,
 } from 'lucide-react-native';
 import React, { useCallback, useState } from 'react';
-import { Pressable, Switch, Text, TextInput, View } from 'react-native';
+import { Alert, Pressable, Switch, Text, TextInput, View } from 'react-native';
 
 import {
   PrimaryButton,
@@ -26,7 +27,7 @@ import { useAuth } from '@/context/auth-context';
 import { useFamily } from '@/context/family-context';
 import {
   type BookedDoctorAccess,
-  DEFAULT_PATIENT_PROFILE,
+  formatReadableDate,
   loadBookedDoctorAccess,
   loadPatientProfile,
   type PatientProfileData,
@@ -38,29 +39,41 @@ import {
 export default function PatientProfileScreen() {
   const router = useRouter();
   const {
+    user,
     displayName,
     profile: authProfile,
     updateUserProfile,
     isSuperAdmin,
     setAdminPreviewRole,
     signOut,
+    deleteAccount,
   } = useAuth();
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const {
     activeMember,
     activeMemberId,
+    updateMemberConsent,
     seniorMode,
     toggleSeniorMode,
     speechLanguage,
     setSpeechLanguage,
     bodyTextClass,
   } = useFamily();
+  const activeUserId = user?.id ?? authProfile?.id ?? null;
 
   const [profile, setProfile] = useState<PatientProfileData>(() => ({
-    ...DEFAULT_PATIENT_PROFILE,
     name:
       activeMemberId === 'self'
-        ? displayName?.trim() || DEFAULT_PATIENT_PROFILE.name
-        : activeMember.fullName,
+        ? displayName?.trim() || authProfile?.email || 'Patient'
+        : activeMember.fullName || activeMember.label,
+    phone: activeMemberId === 'self' ? authProfile?.email || '' : '',
+    bloodGroup:
+      activeMemberId === 'self'
+        ? authProfile?.blood_group || ''
+        : activeMember.bloodGroup || '',
+    emergencyContact: '',
+    allergies:
+      activeMemberId === 'self' ? authProfile?.allergies ?? [] : [],
   }));
   const [newAllergy, setNewAllergy] = useState('');
   const [consents, setConsents] = useState<BookedDoctorAccess[]>([]);
@@ -73,9 +86,10 @@ export default function PatientProfileScreen() {
         const [loadedProfile, loadedDoctors] = await Promise.all([
           loadPatientProfile(
             activeMemberId === 'self' ? displayName : activeMember.fullName,
-            activeMemberId
+            activeMemberId,
+            activeUserId
           ),
-          loadBookedDoctorAccess(authProfile?.id ?? null),
+          loadBookedDoctorAccess(activeUserId),
         ]);
         if (!active) return;
         setProfile(loadedProfile);
@@ -86,7 +100,7 @@ export default function PatientProfileScreen() {
       return () => {
         active = false;
       };
-    }, [displayName, activeMemberId, activeMember.fullName, authProfile?.id])
+    }, [displayName, activeMemberId, activeMember.fullName, activeUserId])
   );
 
   function handleAddAllergy() {
@@ -107,7 +121,7 @@ export default function PatientProfileScreen() {
     };
     setProfile(updated);
     setNewAllergy('');
-    void savePatientProfile(updated, activeMemberId);
+    void savePatientProfile(updated, activeMemberId, activeUserId);
     if (activeMemberId === 'self') {
       void updateUserProfile({ allergies: updated.allergies });
     }
@@ -119,7 +133,7 @@ export default function PatientProfileScreen() {
       allergies: profile.allergies.filter((item) => item !== allergyName),
     };
     setProfile(updated);
-    void savePatientProfile(updated, activeMemberId);
+    void savePatientProfile(updated, activeMemberId, activeUserId);
     if (activeMemberId === 'self') {
       void updateUserProfile({ allergies: updated.allergies });
     }
@@ -146,6 +160,39 @@ export default function PatientProfileScreen() {
   async function handleSignOut() {
     await signOut();
     router.replace('/(auth)/welcome');
+  }
+
+  function confirmDeleteAccount() {
+    Alert.alert(
+      'Delete Account & Erase My Data?',
+      'This will permanently delete your profile, family members, Health Vault files, prescriptions, appointments, and login account. This cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Yes, Erase Everything',
+          style: 'destructive',
+          onPress: () => {
+            void (async () => {
+              setDeletingAccount(true);
+              const res = await deleteAccount();
+              setDeletingAccount(false);
+              if (!res.ok) {
+                Alert.alert(
+                  'Could Not Delete Account',
+                  res.error || 'Please try again when online.'
+                );
+                return;
+              }
+              Alert.alert(
+                'Account Deleted',
+                'Your MEDCHOICE account and all stored medical data have been permanently erased.'
+              );
+              router.replace('/(auth)/welcome');
+            })();
+          },
+        },
+      ]
+    );
   }
 
   return (
@@ -252,16 +299,18 @@ export default function PatientProfileScreen() {
           </View>
           <View className="flex-1 gap-1">
             <Text className="text-xl font-bold text-royal">
-              {activeMemberId === 'self'
+              {(activeMemberId === 'self'
                 ? authProfile?.full_name || profile.name
-                : profile.name}
+                : profile.name
+              ).trim() || 'Name not provided'}
             </Text>
             <View className="flex-row items-center gap-2">
               <Phone size={16} color={THEME_COLORS.textMuted} />
               <Text className="text-base text-slate-700">
-                {activeMemberId === 'self'
+                {(activeMemberId === 'self'
                   ? authProfile?.email || profile.phone
-                  : profile.phone}
+                  : profile.phone
+                ).trim() || 'Not provided'}
               </Text>
             </View>
           </View>
@@ -269,9 +318,10 @@ export default function PatientProfileScreen() {
             <View className="flex-row items-center gap-1">
               <Droplets size={15} color={THEME_COLORS.warningText} />
               <Text className="text-base font-bold text-allergy-text">
-                {activeMemberId === 'self'
+                {(activeMemberId === 'self'
                   ? authProfile?.blood_group || profile.bloodGroup
-                  : profile.bloodGroup}
+                  : profile.bloodGroup
+                ).trim() || 'Not provided'}
               </Text>
             </View>
           </View>
@@ -282,7 +332,7 @@ export default function PatientProfileScreen() {
             Emergency Contact
           </Text>
           <Text className="text-base text-slate-600">
-            {profile.emergencyContact}
+            {profile.emergencyContact.trim() || 'Not provided'}
           </Text>
         </View>
       </SurfaceCard>
@@ -351,6 +401,75 @@ export default function PatientProfileScreen() {
         </View>
       </SurfaceCard>
 
+      {/* Per-Member Consent & Access Control */}
+      <SurfaceCard className="gap-3">
+        <View className="flex-row items-center gap-2">
+          <ShieldCheck size={22} color={THEME_COLORS.primaryDark} />
+          <Text className="text-xl font-bold text-royal">
+            {activeMember.label} Privacy &amp; Consent
+          </Text>
+        </View>
+        <Text className="text-base text-slate-600 leading-6">
+          Explicitly control record consent and Doctor PIN sharing for{' '}
+          {activeMember.fullName.trim() || activeMember.label}.
+        </Text>
+
+        <View className="bg-canvas border border-surface-border rounded-xl p-3.5 flex-row items-center justify-between gap-3">
+          <View className="flex-1">
+            <Text className="text-base font-bold text-royal">
+              Health Vault Record Consent
+            </Text>
+            <Text className="text-sm text-slate-600">
+              {activeMember.consentGranted
+                ? `Consented${
+                    activeMember.consentGrantedAt
+                      ? ` on ${formatReadableDate(
+                          activeMember.consentGrantedAt.split('T')[0]
+                        )}`
+                      : ''
+                  }`
+                : 'Off by default — turn on to store records'}
+            </Text>
+          </View>
+          <Switch
+            value={activeMember.consentGranted}
+            onValueChange={(val) =>
+              void updateMemberConsent(activeMember.id, {
+                consentGranted: val,
+              })
+            }
+            trackColor={{ false: '#CBD5E1', true: '#16C6B1' }}
+            thumbColor="#FFFFFF"
+            accessibilityLabel={`Toggle Health Vault consent for ${activeMember.label}`}
+          />
+        </View>
+
+        <View className="bg-canvas border border-surface-border rounded-xl p-3.5 flex-row items-center justify-between gap-3">
+          <View className="flex-1">
+            <Text className="text-base font-bold text-royal">
+              Allow Doctor PIN Sharing
+            </Text>
+            <Text className="text-sm text-slate-600">
+              {activeMember.sharedWithDoctors
+                ? 'Authorized doctors with 6-digit PIN can view records'
+                : 'Off by default — Doctor PIN sharing blocked'}
+            </Text>
+          </View>
+          <Switch
+            value={activeMember.sharedWithDoctors}
+            disabled={!activeMember.consentGranted}
+            onValueChange={(val) =>
+              void updateMemberConsent(activeMember.id, {
+                sharedWithDoctors: val,
+              })
+            }
+            trackColor={{ false: '#CBD5E1', true: '#0D9488' }}
+            thumbColor="#FFFFFF"
+            accessibilityLabel={`Toggle Doctor PIN sharing for ${activeMember.label}`}
+          />
+        </View>
+      </SurfaceCard>
+
       {/* Doctor Access Control */}
       <SurfaceCard className="gap-3">
         <View className="flex-row items-center gap-2">
@@ -401,6 +520,23 @@ export default function PatientProfileScreen() {
         icon={<LogOut size={20} color={THEME_COLORS.warningText} />}
         onPress={() => void handleSignOut()}
       />
+
+      <SurfaceCard className="bg-allergy-bg border-allergy-border gap-3">
+        <Text className="text-lg font-bold text-allergy-text">
+          Account &amp; Data Erasure
+        </Text>
+        <Text className="text-base text-allergy-text leading-6">
+          Permanently remove your MEDCHOICE account, uploaded medical records,
+          family profiles, and offline device cache.
+        </Text>
+        <PrimaryButton
+          label="Delete Account & Erase My Data"
+          variant="subtle-danger"
+          loading={deletingAccount}
+          icon={<Trash2 size={20} color={THEME_COLORS.warningText} />}
+          onPress={confirmDeleteAccount}
+        />
+      </SurfaceCard>
     </ScreenContainer>
   );
 }

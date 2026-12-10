@@ -4,18 +4,25 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
 
-import { savePatientProfile } from '@/lib/health-locker';
-import { readJsonStore, writeJsonStore } from '@/lib/local-store';
+import {
+  recordSupabaseAuditLog,
+  savePatientProfile,
+} from '@/lib/health-locker';
+import {
+  clearAllUserScopedStorage,
+  readScopedJsonStore,
+  writeScopedJsonStore,
+} from '@/lib/local-store';
 import {
   ExpoSecureStoreAdapter,
-  isSuperAdminEmail,
+  isAdminAccount,
   isSupabaseConfigured,
   registerSupabaseAppStateListener,
   supabase,
-  SUPER_ADMIN_EMAIL,
 } from './supabase';
 
 export type UserRole = 'patient' | 'doctor' | 'clinic' | 'admin';
@@ -66,7 +73,6 @@ export interface DoctorApplicationRow {
 
 export interface UpdateProfileInput {
   full_name?: string;
-  role?: UserRole;
   age?: number | null;
   blood_group?: string;
   allergies?: string[];
@@ -86,14 +92,10 @@ interface AuthContextValue {
   doctorApplication: DoctorApplicationRow | null;
   isLoading: boolean;
   isSupabaseConfigured: boolean;
-  requestEmailOtp: (
-    email: string,
-    intendedRole?: 'patient' | 'doctor' | 'clinic'
-  ) => Promise<{ ok: boolean; message: string }>;
+  requestEmailOtp: (email: string) => Promise<{ ok: boolean; message: string }>;
   verifyEmailOtp: (
     email: string,
-    token: string,
-    intendedRole?: 'patient' | 'doctor' | 'clinic'
+    token: string
   ) => Promise<{
     ok: boolean;
     error: string | null;
@@ -106,11 +108,27 @@ interface AuthContextValue {
   refreshAuthProfile: () => Promise<void>;
   setAdminPreviewRole: (next: 'patient' | 'doctor' | null) => Promise<void>;
   signOut: () => Promise<void>;
+  deleteAccount: () => Promise<{ ok: boolean; error: string | null }>;
 }
 
-const ADMIN_PREVIEW_KEY = 'medchoice_admin_preview_role';
-const CACHED_PROFILE_KEY = 'medchoice_cached_profile_v1';
-export const EMERGENCY_SOS_ASYNC_KEY = 'medchoice_emergency_sos_v1';
+const LEGACY_ADMIN_PREVIEW_KEY = 'medchoice_admin_preview_role';
+const LEGACY_CACHED_PROFILE_KEY = 'medchoice_cached_profile_v1';
+export const EMERGENCY_CARD_SCOPE = 'emergency_card';
+
+export function emergencySosStorageKey(
+  userId: string,
+  memberId = 'self'
+): string {
+  return `medchoice:${userId}:${memberId}:${EMERGENCY_CARD_SCOPE}`;
+}
+
+function cachedProfileSecureKey(userId: string): string {
+  return `medchoice_${userId}_cached_profile`;
+}
+
+function adminPreviewSecureKey(userId: string): string {
+  return `medchoice_${userId}_admin_preview`;
+}
 
 export interface OfflineEmergencySosSnapshot {
   fullName: string;
@@ -119,6 +137,8 @@ export interface OfflineEmergencySosSnapshot {
   allergies: string[];
   chronicConditions: string[];
   emergencyContact: string;
+  isEmergencyVerified?: boolean;
+  emergencyVerifiedAt?: string | null;
   cachedAt: string;
 }
 
@@ -136,34 +156,66 @@ function normalizeRole(value: unknown): UserRole {
   return 'patient';
 }
 
+async function clearSecureAuthCaches(userId?: string | null): Promise<void> {
+  const keys = [LEGACY_ADMIN_PREVIEW_KEY, LEGACY_CACHED_PROFILE_KEY];
+  if (userId?.trim()) {
+    keys.push(
+      cachedProfileSecureKey(userId.trim()),
+      adminPreviewSecureKey(userId.trim())
+    );
+  }
+  await Promise.all(keys.map((k) => ExpoSecureStoreAdapter.removeItem(k)));
+}
+
 async function cacheEmergencyProfileOffline(profile: UserProfile): Promise<void> {
+  if (!profile.id?.trim()) return;
   try {
+    const existingSos =
+      await readScopedJsonStore<OfflineEmergencySosSnapshot | null>(
+        profile.id,
+        EMERGENCY_CARD_SCOPE,
+        null,
+        'self'
+      );
     await savePatientProfile(
       {
         name: profile.full_name || profile.email,
         phone: profile.email,
-        bloodGroup: profile.blood_group || 'O+',
-        emergencyContact:
-          profile.emergency_contact || 'Add emergency contact in Profile',
+        bloodGroup: profile.blood_group || '',
+        emergencyContact: profile.emergency_contact || '',
         allergies: profile.allergies ?? [],
       },
-      'self'
+      'self',
+      profile.id
     );
-    await Promise.all([
+    const promises: Promise<void>[] = [
       ExpoSecureStoreAdapter.setItem(
-        CACHED_PROFILE_KEY,
+        cachedProfileSecureKey(profile.id),
         JSON.stringify(profile)
       ),
-      writeJsonStore<OfflineEmergencySosSnapshot>(EMERGENCY_SOS_ASYNC_KEY, {
-        fullName: profile.full_name || profile.email,
-        age: profile.age ?? null,
-        bloodGroup: profile.blood_group || 'O+',
-        allergies: profile.allergies ?? [],
-        chronicConditions: profile.chronic_conditions ?? [],
-        emergencyContact: profile.emergency_contact || '',
-        cachedAt: new Date().toISOString(),
-      }),
-    ]);
+    ];
+    // Offline Emergency Card only caches explicitly user-confirmed emergency details
+    if (existingSos?.isEmergencyVerified) {
+      promises.push(
+        writeScopedJsonStore<OfflineEmergencySosSnapshot>(
+          profile.id,
+          EMERGENCY_CARD_SCOPE,
+          {
+            fullName: profile.full_name || profile.email,
+            age: profile.age ?? null,
+            bloodGroup: profile.blood_group || '',
+            allergies: profile.allergies ?? [],
+            chronicConditions: profile.chronic_conditions ?? [],
+            emergencyContact: profile.emergency_contact || '',
+            isEmergencyVerified: true,
+            emergencyVerifiedAt: existingSos.emergencyVerifiedAt ?? null,
+            cachedAt: new Date().toISOString(),
+          },
+          'self'
+        )
+      );
+    }
+    await Promise.all(promises);
   } catch {
     // Best-effort offline SOS cache
   }
@@ -178,24 +230,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     'patient' | 'doctor' | null
   >(null);
   const [isLoading, setIsLoading] = useState(true);
+  const lastActiveUserIdRef = useRef<string | null>(null);
 
   const syncUserRecords = useCallback(
     async (
-      activeSession: Session | null,
-      intendedRole?: 'patient' | 'doctor' | 'clinic'
+      activeSession: Session | null
     ): Promise<{
       profile: UserProfile | null;
       doctorApplication: DoctorApplicationRow | null;
     }> => {
       if (!activeSession?.user || !isSupabaseConfigured) {
+        const prevUserId = lastActiveUserIdRef.current;
+        if (prevUserId) {
+          lastActiveUserIdRef.current = null;
+          await Promise.all([
+            clearAllUserScopedStorage(prevUserId),
+            clearSecureAuthCaches(prevUserId),
+          ]);
+        }
         setProfile(null);
         setDoctorApplication(null);
         return { profile: null, doctorApplication: null };
       }
 
       const authUser = activeSession.user;
+      if (
+        lastActiveUserIdRef.current &&
+        lastActiveUserIdRef.current !== authUser.id
+      ) {
+        const previousId = lastActiveUserIdRef.current;
+        await Promise.all([
+          clearAllUserScopedStorage(previousId),
+          clearSecureAuthCaches(previousId),
+        ]);
+      }
+      lastActiveUserIdRef.current = authUser.id;
       const cleanEmail = (authUser.email ?? '').trim().toLowerCase();
-      const superAdmin = isSuperAdminEmail(cleanEmail);
+      const hasJwtAdminClaim =
+        authUser.app_metadata && authUser.app_metadata.role === 'admin';
 
       // Load or create row in `profiles`
       const { data: existingRow } = await supabase
@@ -207,34 +279,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       let resolvedProfile: UserProfile;
 
       if (existingRow) {
-        const targetRole: UserRole = superAdmin
+        const dbRole: UserRole = hasJwtAdminClaim
           ? 'admin'
-          : intendedRole &&
-              existingRow.role === 'patient' &&
-              (intendedRole === 'doctor' || intendedRole === 'clinic')
-            ? intendedRole
-            : normalizeRole(existingRow.role);
-
-        if (targetRole !== existingRow.role) {
-          await supabase
-            .from('profiles')
-            .update({
-              role: targetRole,
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', authUser.id);
-        }
+          : normalizeRole(existingRow.role);
 
         resolvedProfile = {
           id: String(existingRow.id),
           email: String(existingRow.email ?? cleanEmail),
           full_name: String(existingRow.full_name ?? ''),
-          role: targetRole,
+          role: dbRole,
           age:
             typeof existingRow.age === 'number' ? existingRow.age : null,
           blood_group: existingRow.blood_group
             ? String(existingRow.blood_group)
-            : 'O+',
+            : null,
           allergies: Array.isArray(existingRow.allergies)
             ? existingRow.allergies.map(String)
             : [],
@@ -246,18 +304,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             : '',
         };
       } else {
-        const initialRole: UserRole = superAdmin
-          ? 'admin'
-          : intendedRole ??
-            normalizeRole(authUser.user_metadata?.intended_role);
-
+        // New users strictly default to 'patient'; doctor/clinic/admin elevation occurs server-side only
         const defaultProfile: UserProfile = {
           id: authUser.id,
           email: cleanEmail,
-          full_name: superAdmin ? 'Prajjwal Kadyan (Super-Admin)' : '',
-          role: initialRole,
+          full_name: '',
+          role: hasJwtAdminClaim ? 'admin' : 'patient',
           age: null,
-          blood_group: 'O+',
+          blood_group: null,
           allergies: [],
           chronic_conditions: [],
           emergency_contact: '',
@@ -268,7 +322,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             id: defaultProfile.id,
             email: defaultProfile.email,
             full_name: defaultProfile.full_name,
-            role: defaultProfile.role,
+            role: 'patient',
             blood_group: defaultProfile.blood_group,
             allergies: defaultProfile.allergies,
             chronic_conditions: defaultProfile.chronic_conditions,
@@ -307,31 +361,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async function bootstrap() {
       try {
         if (isSupabaseConfigured) {
-          const [{ data }, storedPreview] = await Promise.all([
-            supabase.auth.getSession(),
-            ExpoSecureStoreAdapter.getItem(ADMIN_PREVIEW_KEY),
-          ]);
+          const { data } = await supabase.auth.getSession();
           if (!mounted) return;
 
           setSession(data.session);
 
-          if (data.session) {
-            try {
-              await syncUserRecords(data.session);
-            } catch {
-              const cachedRaw = await ExpoSecureStoreAdapter.getItem(
-                CACHED_PROFILE_KEY
-              );
-              if (cachedRaw && mounted) {
-                try {
-                  setProfile(JSON.parse(cachedRaw) as UserProfile);
-                } catch {
-                  // Ignore malformed cached JSON
+          if (data.session?.user) {
+            const activeUserId = data.session.user.id;
+            const storedPreview = await ExpoSecureStoreAdapter.getItem(
+              adminPreviewSecureKey(activeUserId)
+            );
+            const synced = await (async () => {
+              try {
+                return await syncUserRecords(data.session);
+              } catch {
+                const cachedRaw = await ExpoSecureStoreAdapter.getItem(
+                  cachedProfileSecureKey(activeUserId)
+                );
+                if (cachedRaw && mounted) {
+                  try {
+                    const parsed = JSON.parse(cachedRaw) as UserProfile;
+                    setProfile(parsed);
+                    return { profile: parsed, doctorApplication: null };
+                  } catch {
+                    // Ignore malformed cached JSON
+                  }
                 }
+                return { profile: null, doctorApplication: null };
               }
-            }
+            })();
             if (
-              isSuperAdminEmail(data.session.user?.email) &&
+              isAdminAccount(
+                synced.profile?.role,
+                data.session.user?.app_metadata
+              ) &&
               (storedPreview === 'patient' || storedPreview === 'doctor')
             ) {
               setAdminPreviewRoleState(storedPreview);
@@ -354,9 +417,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (nextSession) {
           void syncUserRecords(nextSession);
         } else {
+          const prevUserId = lastActiveUserIdRef.current;
+          lastActiveUserIdRef.current = null;
           setProfile(null);
           setDoctorApplication(null);
           setAdminPreviewRoleState(null);
+          void clearAllUserScopedStorage(prevUserId);
+          void clearSecureAuthCaches(prevUserId);
         }
       }
     );
@@ -369,8 +436,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [syncUserRecords]);
 
   async function requestEmailOtp(
-    email: string,
-    intendedRole: 'patient' | 'doctor' | 'clinic' = 'patient'
+    email: string
   ): Promise<{ ok: boolean; message: string }> {
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail.includes('@')) {
@@ -390,10 +456,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         email: cleanEmail,
         options: {
           shouldCreateUser: true,
-          data: {
-            intended_role:
-              cleanEmail === SUPER_ADMIN_EMAIL ? 'admin' : intendedRole,
-          },
         },
       });
 
@@ -418,8 +480,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   async function verifyEmailOtp(
     email: string,
-    token: string,
-    intendedRole?: 'patient' | 'doctor' | 'clinic'
+    token: string
   ): Promise<{
     ok: boolean;
     error: string | null;
@@ -474,7 +535,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       setSession(data.session);
-      const synced = await syncUserRecords(data.session, intendedRole);
+      const synced = await syncUserRecords(data.session);
       return {
         ok: true,
         error: null,
@@ -508,17 +569,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     const email = (session.user.email ?? '').trim().toLowerCase();
-    const nextRole: UserRole = isSuperAdminEmail(email)
-      ? 'admin'
-      : patch.role ?? profile?.role ?? 'patient';
 
     const payload = {
       id: session.user.id,
       email,
       full_name: patch.full_name ?? profile?.full_name ?? '',
-      role: nextRole,
       age: patch.age !== undefined ? patch.age : profile?.age ?? null,
-      blood_group: patch.blood_group ?? profile?.blood_group ?? 'O+',
+      blood_group:
+        patch.blood_group !== undefined
+          ? patch.blood_group.trim() || null
+          : profile?.blood_group ?? null,
       allergies: patch.allergies ?? profile?.allergies ?? [],
       chronic_conditions:
         patch.chronic_conditions ?? profile?.chronic_conditions ?? [],
@@ -543,7 +603,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       full_name: String(data.full_name ?? ''),
       role: normalizeRole(data.role),
       age: typeof data.age === 'number' ? data.age : null,
-      blood_group: data.blood_group ? String(data.blood_group) : 'O+',
+      blood_group: data.blood_group ? String(data.blood_group) : null,
       allergies: Array.isArray(data.allergies)
         ? data.allergies.map(String)
         : [],
@@ -557,6 +617,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     setProfile(updated);
     await cacheEmergencyProfileOffline(updated);
+    void recordSupabaseAuditLog({
+      userId: session.user.id,
+      recordId: session.user.id,
+      action: 'profile_update',
+      actorId: session.user.id,
+      metadata: { fields: Object.keys(patch) },
+    });
     return { ok: true, error: null, profile: updated };
   }
 
@@ -569,32 +636,96 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   async function setAdminPreviewRole(
     next: 'patient' | 'doctor' | null
   ): Promise<void> {
-    if (!isSuperAdminEmail(session?.user?.email)) {
+    if (
+      !isAdminAccount(profile?.role, session?.user?.app_metadata) ||
+      !session?.user?.id
+    ) {
       return;
     }
     setAdminPreviewRoleState(next);
+    const key = adminPreviewSecureKey(session.user.id);
     if (next) {
-      await ExpoSecureStoreAdapter.setItem(ADMIN_PREVIEW_KEY, next);
+      await ExpoSecureStoreAdapter.setItem(key, next);
     } else {
-      await ExpoSecureStoreAdapter.removeItem(ADMIN_PREVIEW_KEY);
+      await ExpoSecureStoreAdapter.removeItem(key);
     }
   }
 
   async function signOut(): Promise<void> {
+    const prevUserId = session?.user?.id ?? lastActiveUserIdRef.current;
+    lastActiveUserIdRef.current = null;
     if (isSupabaseConfigured) {
-      await supabase.auth.signOut();
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Proceed with full local cleanup even if network is offline
+      }
     }
     setSession(null);
     setProfile(null);
     setDoctorApplication(null);
     setAdminPreviewRoleState(null);
     await Promise.all([
-      ExpoSecureStoreAdapter.removeItem(ADMIN_PREVIEW_KEY),
-      ExpoSecureStoreAdapter.removeItem(CACHED_PROFILE_KEY),
+      clearAllUserScopedStorage(prevUserId),
+      clearSecureAuthCaches(prevUserId),
     ]);
   }
 
-  const isSuperAdmin = isSuperAdminEmail(session?.user?.email);
+  async function deleteAccount(): Promise<{
+    ok: boolean;
+    error: string | null;
+  }> {
+    if (!session?.user || !isSupabaseConfigured) {
+      return {
+        ok: false,
+        error: 'You must be signed in to delete your account.',
+      };
+    }
+
+    const activeUid = session.user.id;
+    try {
+      const { data, error } = await supabase.functions.invoke('delete-account', {
+        body: { confirm: true },
+      });
+
+      if (error) {
+        return { ok: false, error: error.message || 'Account deletion failed.' };
+      }
+
+      if (data && typeof data === 'object' && 'error' in data && data.error) {
+        return { ok: false, error: String(data.error) };
+      }
+
+      lastActiveUserIdRef.current = null;
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Account already deleted server-side; clear local session state below
+      }
+      setSession(null);
+      setProfile(null);
+      setDoctorApplication(null);
+      setAdminPreviewRoleState(null);
+      await Promise.all([
+        clearAllUserScopedStorage(activeUid),
+        clearSecureAuthCaches(activeUid),
+      ]);
+      return { ok: true, error: null };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Unable to delete account right now.',
+      };
+    }
+  }
+
+  const isSuperAdmin = isAdminAccount(
+    profile?.role,
+    session?.user?.app_metadata
+  );
   const role: UserRole | null = session
     ? isSuperAdmin
       ? 'admin'
@@ -630,6 +761,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         refreshAuthProfile,
         setAdminPreviewRole,
         signOut,
+        deleteAccount,
       }}
     >
       {children}

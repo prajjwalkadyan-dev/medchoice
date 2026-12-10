@@ -54,8 +54,8 @@ import {
   saveDoctorQueue,
 } from '@/lib/doctor-portal';
 import {
-  DEFAULT_PATIENT_PROFILE,
   DEFAULT_PATIENT_VITALS,
+  doctorFetchConsentedRecords,
   fetchHealthDocuments,
   fetchMedicalHistory,
   formatReadableDate,
@@ -66,9 +66,8 @@ import {
   loadPatientVitals,
   type MedicalHistoryEntry,
   type PatientVitals,
+  redeemDoctorPinSession,
   resolveMedicineId,
-  SAMPLE_HEALTH_DOCUMENTS,
-  SAMPLE_MEDICAL_HISTORY,
   saveDoctorPrescriptionToLocker,
 } from '@/lib/health-locker';
 import { FALLBACK_MEDICINES } from '@/lib/medicines';
@@ -90,6 +89,7 @@ export default function DoctorPatientViewScreen() {
   const {
     displayName,
     user,
+    profile,
     doctorApplication,
     refreshAuthProfile,
     isSuperAdmin,
@@ -151,11 +151,11 @@ export default function DoctorPatientViewScreen() {
       loadClinicSetup(displayName),
       loadDoctorQueue(),
       getActiveQueuePatientId(),
-      loadPatientProfile(),
+      loadPatientProfile(null, 'self', user?.id ?? null),
       loadPatientVitals(),
       fetchMedicalHistory(null),
       fetchHealthDocuments(null),
-      loadOrCreateLockerPin(),
+      loadOrCreateLockerPin('self', user?.id ?? null),
     ]);
 
     const currentPatient =
@@ -172,7 +172,7 @@ export default function DoctorPatientViewScreen() {
     setHistoryItems(history);
     setDocuments(docs);
     setActiveLockerPin(lockerPin);
-  }, [displayName]);
+  }, [displayName, user?.id]);
 
   useFocusEffect(
     useCallback(() => {
@@ -215,11 +215,42 @@ export default function DoctorPatientViewScreen() {
       Alert.alert('Invalid PIN', 'Enter a 6-digit Health Locker PIN.');
       return;
     }
+    const redeemRes = await redeemDoctorPinSession(
+      pinEntry.trim(),
+      user?.id ?? null
+    );
+    if (!redeemRes.ok || !redeemRes.patientId) {
+      Alert.alert(
+        'PIN Unlock Denied',
+        redeemRes.error ||
+          'Invalid, expired, revoked, or unauthorized Health Locker PIN.'
+      );
+      return;
+    }
+
+    const consented = await doctorFetchConsentedRecords(redeemRes.patientId);
+    if (consented.ok) {
+      setHistoryItems(consented.history);
+      setDocuments(consented.documents);
+      if (consented.vitals) setVitals(consented.vitals);
+      if (consented.allergies) setAllergies(consented.allergies);
+    }
+
+    const updatedPatient: DoctorQueueAppointment = {
+      ...selectedPatient,
+      id: redeemRes.patientId,
+      patientName: consented.patientName || redeemRes.patientName || selectedPatient.patientName,
+      bloodGroup: consented.bloodGroup || redeemRes.bloodGroup || selectedPatient.bloodGroup,
+      age: consented.age ?? redeemRes.age ?? selectedPatient.age,
+      allergiesOverride: consented.allergies ?? redeemRes.allergies ?? selectedPatient.allergiesOverride,
+      historyShared: true,
+    };
+
     const updatedQueue = queue.map((item) =>
-      item.id === selectedPatient.id ? { ...item, historyShared: true } : item
+      item.id === selectedPatient.id ? updatedPatient : item
     );
     setQueue(updatedQueue);
-    setSelectedPatient({ ...selectedPatient, historyShared: true });
+    setSelectedPatient(updatedPatient);
     await saveDoctorQueue(updatedQueue);
     setPinEntry('');
   }
@@ -306,6 +337,14 @@ export default function DoctorPatientViewScreen() {
         dosage: m.dosage,
       })),
       advice: adviceNotes.trim() || undefined,
+      verificationStatus:
+        doctorApplication?.verification_status === 'verified' && user?.id
+          ? 'verified'
+          : 'generated',
+      verifiedByDoctorId:
+        doctorApplication?.verification_status === 'verified' && user?.id
+          ? user.id
+          : null,
     };
 
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -346,7 +385,10 @@ export default function DoctorPatientViewScreen() {
   }
 
   const isApprovedDoctor =
-    isSuperAdmin || doctorApplication?.verification_status === 'verified';
+    isSuperAdmin ||
+    ((profile?.role === 'doctor' || profile?.role === 'clinic') &&
+      doctorApplication?.verification_status === 'verified' &&
+      Boolean(doctorApplication?.medical_reg_number?.trim()));
 
   if (!setupLoaded) {
     return (
@@ -736,7 +778,10 @@ export default function DoctorPatientViewScreen() {
           <View className="bg-benefit-bg border border-benefit-border rounded-xl p-3.5 flex-row items-center gap-2.5">
             <CheckCircle2 size={20} color={THEME_COLORS.benefitText} />
             <Text className="flex-1 text-base font-semibold text-benefit-text">
-              Saved to Patient&apos;s Illness Timeline &amp; Verified Doctor Rx Vault!
+              {lastIssuedRx?.prescriptionStatus === 'verified' &&
+              lastIssuedRx?.verifiedByDoctorId
+                ? "Verified by backend and saved to Patient's Health Vault!"
+                : 'Saved locally (Pending backend doctor verification).'}
             </Text>
           </View>
         ) : null}
@@ -752,6 +797,10 @@ export default function DoctorPatientViewScreen() {
       {lastIssuedRx && lastIssuedRx.verificationId ? (
         <QrPrescriptionCard
           verificationId={lastIssuedRx.verificationId}
+          verificationToken={lastIssuedRx.verificationToken}
+          prescriptionStatus={lastIssuedRx.prescriptionStatus ?? 'generated'}
+          verifiedByDoctorId={lastIssuedRx.verifiedByDoctorId}
+          verifiedAt={lastIssuedRx.verifiedAt}
           doctorName={lastIssuedRx.doctorName || clinicSetup.doctorName}
           doctorRegNumber={
             lastIssuedRx.doctorRegNumber || clinicSetup.registrationNumber
@@ -767,6 +816,7 @@ export default function DoctorPatientViewScreen() {
 
       <DocumentViewerModal
         document={viewingDoc}
+        actorId={user?.id ?? null}
         onClose={() => setViewingDoc(null)}
       />
 
@@ -801,6 +851,14 @@ export default function DoctorPatientViewScreen() {
               name: m.name,
               dosage: m.dosage,
             })),
+            verificationStatus:
+              doctorApplication?.verification_status === 'verified' && user?.id
+                ? 'verified'
+                : 'generated',
+            verifiedByDoctorId:
+              doctorApplication?.verification_status === 'verified' && user?.id
+                ? user.id
+                : null,
             advice: adviceNotes.trim() || undefined,
           }}
         />

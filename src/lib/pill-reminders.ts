@@ -1,4 +1,4 @@
-import { readJsonStore, writeJsonStore } from '@/lib/local-store';
+import { readScopedJsonStore, writeScopedJsonStore } from '@/lib/local-store';
 
 export type PillTimeOfDay = 'Morning' | 'Afternoon' | 'Night';
 export type FoodTiming = 'Before Food' | 'After Food';
@@ -11,17 +11,19 @@ export interface PillReminder {
   createdAt: string;
 }
 
-const REMINDERS_BASE_KEY = 'medchoice_pill_reminders_v1';
-
-function remindersKey(memberId?: string | null): string {
-  if (!memberId || memberId === 'self') return REMINDERS_BASE_KEY;
-  return `${REMINDERS_BASE_KEY}_${memberId}`;
-}
+const REMINDERS_SCOPE = 'pill_reminders';
 
 export async function loadPillReminders(
-  memberId?: string | null
+  memberId?: string | null,
+  userId?: string | null
 ): Promise<PillReminder[]> {
-  return readJsonStore<PillReminder[]>(remindersKey(memberId), []);
+  if (!userId?.trim()) return [];
+  return readScopedJsonStore<PillReminder[]>(
+    userId,
+    REMINDERS_SCOPE,
+    [],
+    memberId || 'self'
+  );
 }
 
 export async function savePillReminder(
@@ -30,9 +32,11 @@ export async function savePillReminder(
     timesOfDay: PillTimeOfDay[];
     foodTiming: FoodTiming;
   },
-  memberId?: string | null
+  memberId?: string | null,
+  userId?: string | null
 ): Promise<PillReminder[]> {
-  const current = await loadPillReminders(memberId);
+  if (!userId?.trim()) return [];
+  const current = await loadPillReminders(memberId, userId);
   const created: PillReminder = {
     id: `rem-${Date.now()}`,
     medicineName: input.medicineName.trim(),
@@ -41,16 +45,18 @@ export async function savePillReminder(
     createdAt: new Date().toISOString(),
   };
   const next = [created, ...current];
-  await writeJsonStore(remindersKey(memberId), next);
+  await writeScopedJsonStore(userId, REMINDERS_SCOPE, next, memberId || 'self');
   return next;
 }
 
 export async function removePillReminder(
   reminderId: string,
-  memberId?: string | null
+  memberId?: string | null,
+  userId?: string | null
 ): Promise<PillReminder[]> {
-  const current = await loadPillReminders(memberId);
+  if (!userId?.trim()) return [];
+  const current = await loadPillReminders(memberId, userId);
   const next = current.filter((r) => r.id !== reminderId);
-  await writeJsonStore(remindersKey(memberId), next);
+  await writeScopedJsonStore(userId, REMINDERS_SCOPE, next, memberId || 'self');
   return next;
 }
