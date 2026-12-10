@@ -93,7 +93,7 @@ export default function DoctorSignupScreen() {
     '',
     '',
   ]);
-  const otpRefs = useRef<Array<{ focus: () => void } | null>>([]);
+  const otpRefs = useRef<({ focus: () => void } | null)[]>([]);
   const [resendSeconds, setResendSeconds] = useState(0);
   const [authStatus, setAuthStatus] = useState<{
     text: string;

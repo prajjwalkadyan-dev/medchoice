@@ -51,7 +51,7 @@ export default function PatientLoginScreen() {
     '',
     '',
   ]);
-  const otpRefs = useRef<Array<{ focus: () => void } | null>>([]);
+  const otpRefs = useRef<({ focus: () => void } | null)[]>([]);
   const [resendSeconds, setResendSeconds] = useState(0);
 
   // 1-Step First-Time Profile Onboarding

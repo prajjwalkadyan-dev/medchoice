@@ -374,7 +374,7 @@ export default function PatientMedicinesScreen() {
       active = false;
       clearTimeout(timer);
     };
-  }, [query, searchMode, medicines.length]);
+  }, [query, searchMode, medicines]);
 
   // Automatic 500ms debounced Clinical Verdict lookup (no extra button tap needed)
   useEffect(() => {

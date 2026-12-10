@@ -270,6 +270,14 @@ export default function PatientAppointmentsScreen() {
               ) : null}
             </View>
 
+            {apt.status === 'pending_sync' ? (
+              <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl p-3">
+                <Text className="text-base font-semibold text-soft-orange-text">
+                  Saved offline only — not yet synced or confirmed by the clinic. Re-book once online.
+                </Text>
+              </View>
+            ) : null}
+
             {/* Video Consultation Card */}
             {apt.status === 'confirmed' &&
             apt.visitType === 'video' &&
@@ -304,12 +312,15 @@ export default function PatientAppointmentsScreen() {
             ) : null}
 
             {/* Live Clinic Queue Status Card for Confirmed In-Person Visits */}
-            {apt.status === 'confirmed' && apt.visitType === 'clinic' ? (
+            {apt.status === 'confirmed' &&
+            apt.visitType === 'clinic' &&
+            typeof apt.tokenNumber === 'number' &&
+            apt.tokenNumber > 0 ? (
               (() => {
                 const liveState =
                   (apt.doctorId ? tokenByDoctor[apt.doctorId] : undefined) ??
                   tokenState;
-                const myToken = apt.tokenNumber ?? 14;
+                const myToken = apt.tokenNumber;
                 const diff = myToken - liveState.currentlyServingToken;
                 return (
                   <View className="bg-mint border border-primary-border rounded-xl p-3.5 gap-2.5">

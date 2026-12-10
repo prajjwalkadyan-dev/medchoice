@@ -1,9 +1,7 @@
 import {
-  AlertOctagon,
   AlertTriangle,
   Building2,
   Calendar,
-  Camera,
   CheckCircle2,
   ChevronDown,
   ChevronUp,

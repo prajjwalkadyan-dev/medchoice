@@ -18,7 +18,6 @@ import { Alert, Pressable, Switch, Text, TextInput, View } from 'react-native';
 import {
   PrimaryButton,
   ScreenContainer,
-  StatusBadge,
   SurfaceCard,
   THEME_COLORS,
 } from '@/components/carevault-ui';

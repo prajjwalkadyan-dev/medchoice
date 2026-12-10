@@ -639,7 +639,8 @@ export default function DoctorAppointmentsScreen() {
                   {patient.patientName}
                 </Text>
                 <Text className="text-base text-slate-600">
-                  {patient.age} yrs • {patient.gender}
+                  {patient.age > 0 ? `${patient.age} yrs • ` : ''}
+                  {patient.gender}
                 </Text>
               </View>
             </View>
