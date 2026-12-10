@@ -400,12 +400,42 @@ export interface MedicineCompatibilityResult {
 }
 
 const ALLERGY_SYNONYMS: Record<string, string[]> = {
-  penicillin: ['amoxicillin', 'clavulanic', 'augmentin', 'ampicillin'],
-  sulfa: ['sulfamethoxazole', 'trimethoprim', 'sulfasalazine'],
-  paracetamol: ['paracetamol', 'acetaminophen', 'dolo', 'crocin', 'calpol'],
-  aspirin: ['aspirin', 'salicylate', 'nsaid', 'ecosprin', 'ibuprofen', 'diclofenac'],
-  macrolide: ['azithromycin', 'azithral', 'erythromycin', 'clarithromycin'],
-  nsaid: ['ibuprofen', 'diclofenac', 'naproxen', 'aceclofenac', 'combiflam', 'aspirin'],
+  penicillin: ['amoxicillin', 'clavulanic', 'clavulanate', 'augmentin', 'clavam', 'moxikind', 'ampicillin', 'piperacillin', 'beta-lactam'],
+  amoxicillin: ['amoxicillin', 'clavulanic', 'augmentin', 'clavam', 'moxikind', 'penicillin'],
+  beta_lactam: ['amoxicillin', 'clavulanic', 'augmentin', 'cefixime', 'ceftriaxone', 'cephalexin', 'penicillin'],
+  sulfa: ['sulfamethoxazole', 'trimethoprim', 'sulfasalazine', 'cotrimoxazole', 'septran', 'bactrim'],
+  paracetamol: ['paracetamol', 'acetaminophen', 'dolo', 'crocin', 'calpol', 'combiflam', 'sumo'],
+  acetaminophen: ['paracetamol', 'acetaminophen', 'dolo', 'crocin', 'calpol', 'combiflam'],
+  aspirin: ['aspirin', 'acetylsalicylic', 'salicylate', 'nsaid', 'ecosprin', 'disprin', 'ibuprofen', 'diclofenac'],
+  macrolide: ['azithromycin', 'azithral', 'azee', 'erythromycin', 'clarithromycin'],
+  nsaid: ['ibuprofen', 'diclofenac', 'naproxen', 'aceclofenac', 'ketorolac', 'piroxicam', 'combiflam', 'brufen', 'voveran', 'aspirin', 'ecosprin', 'nimesulide'],
+  ibuprofen: ['ibuprofen', 'combiflam', 'brufen', 'nsaid'],
+  diclofenac: ['diclofenac', 'voveran', 'volini', 'nsaid'],
+  antihistamine: ['cetirizine', 'levocetirizine', 'fexofenadine', 'okacet', 'cetzine', 'allegra', 'montair'],
+};
+
+const COMMON_BRAND_SALT_HINTS: Record<string, string> = {
+  dolo: 'paracetamol acetaminophen',
+  crocin: 'paracetamol acetaminophen',
+  calpol: 'paracetamol acetaminophen',
+  combiflam: 'ibuprofen paracetamol acetaminophen nsaid',
+  brufen: 'ibuprofen nsaid',
+  voveran: 'diclofenac nsaid',
+  ecosprin: 'aspirin acetylsalicylic acid nsaid antiplatelet',
+  augmentin: 'amoxicillin clavulanic acid penicillin beta-lactam',
+  clavam: 'amoxicillin clavulanic acid penicillin beta-lactam',
+  moxikind: 'amoxicillin clavulanic acid penicillin beta-lactam',
+  azithral: 'azithromycin macrolide',
+  azee: 'azithromycin macrolide',
+  okacet: 'cetirizine antihistamine',
+  cetzine: 'cetirizine antihistamine',
+  allegra: 'fexofenadine antihistamine',
+  montair: 'montelukast levocetirizine antihistamine',
+  'pan-d': 'pantoprazole domperidone',
+  pantocid: 'pantoprazole',
+  omez: 'omeprazole',
+  septran: 'sulfamethoxazole trimethoprim sulfa',
+  bactrim: 'sulfamethoxazole trimethoprim sulfa',
 };
 
 const SALT_GROUPS = {
@@ -492,15 +522,71 @@ export function findAllergyConflictsForMedicine(
     if (!clean) continue;
 
     const synonyms = Object.entries(ALLERGY_SYNONYMS)
-      .filter(([key]) => clean.includes(key))
+      .filter(([key, list]) => clean.includes(key.replace('_', ' ')) || clean.includes(key) || list.some((s) => clean.includes(s)))
       .flatMap(([, list]) => list);
 
-    const terms = [clean, ...synonyms];
+    const terms = Array.from(new Set([clean, ...synonyms]));
     if (terms.some((term) => haystack.includes(term))) {
       hits.push(`${med.brandName} (${med.genericSalt}) conflicts with "${allergy}"`);
     }
   }
   return hits;
+}
+
+export function checkDoctorPrescriptionAllergy(
+  meds: { name: string; medicineId?: string; genericSalt?: string }[],
+  allergies: string[]
+): string | null {
+  if (!Array.isArray(allergies) || allergies.length === 0 || meds.length === 0) {
+    return null;
+  }
+
+  for (const med of meds) {
+    const medLower = med.name.trim().toLowerCase();
+    const catalogItem = FALLBACK_MEDICINES.find(
+      (m) =>
+        m.id === med.medicineId ||
+        m.brandName.toLowerCase() === medLower ||
+        m.genericSalt.toLowerCase().includes(medLower)
+    );
+    const brandHintSalts = Object.entries(COMMON_BRAND_SALT_HINTS)
+      .filter(([brand]) => medLower.includes(brand))
+      .map(([, saltText]) => saltText)
+      .join(' ');
+
+    const haystack = [
+      med.name,
+      med.genericSalt ?? '',
+      catalogItem?.genericSalt ?? '',
+      brandHintSalts,
+      catalogItem?.whoCannotConsume.join(' ') ?? '',
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    for (const rawAllergy of allergies) {
+      const clean = rawAllergy.trim().toLowerCase();
+      if (!clean) continue;
+
+      const synonyms = Object.entries(ALLERGY_SYNONYMS)
+        .filter(
+          ([key, list]) =>
+            clean.includes(key.replace('_', ' ')) ||
+            clean.includes(key) ||
+            list.some((s) => clean.includes(s))
+        )
+        .flatMap(([, list]) => list);
+
+      const terms = Array.from(new Set([clean, ...synonyms]));
+      if (terms.some((term) => haystack.includes(term))) {
+        const saltNote =
+          catalogItem?.genericSalt || med.genericSalt || brandHintSalts || 'active ingredient';
+        return `${med.name} (${saltNote.trim()}) conflicts with patient's listed allergy: "${rawAllergy.trim()}".`;
+      }
+    }
+  }
+
+  return null;
 }
 
 export function checkMedicineCompatibility(
@@ -662,6 +748,65 @@ export function checkMedicineCompatibility(
         : [
             'Confirm with your doctor before taking both in the same treatment plan.',
             'Report any dizziness, fainting, or palpitations immediately.',
+          ],
+      allergyConflicts: [],
+    };
+  }
+
+  const bothNsaid =
+    matchesAnySalt(textA, SALT_GROUPS.nsaid) &&
+    matchesAnySalt(textB, SALT_GROUPS.nsaid);
+
+  if (bothNsaid) {
+    return {
+      score: 20,
+      status: 'warning',
+      severity: 'Severe (Avoid Combination)',
+      matchedRule: 'DUPLICATE_NSAID_CLASS',
+      headline: isHi
+        ? 'गंभीर सावधानी — दोहरी NSAID दर्द निवारक दवाएँ'
+        : 'Severe (Avoid Combination) — Duplicate NSAID Painkillers',
+      explanation: isHi
+        ? `${medA.brandName} और ${medB.brandName} दोनों NSAID वर्ग की दवाएँ हैं। एक साथ लेने से पेट में अल्सर, रक्तस्राव और किडनी पर दबाव का जोखिम बढ़ता है।`
+        : `${medA.brandName} and ${medB.brandName} are both NSAIDs. Combining two NSAIDs raises stomach bleeding and kidney injury risk without added benefit.`,
+      tips: isHi
+        ? [
+            'डॉक्टर की स्पष्ट सलाह के बिना दो NSAID दवाएँ साथ न लें।',
+            'पेट में जलन, काला मल या सूजन होने पर डॉक्टर से मिलें।',
+          ]
+        : [
+            'Do not take two NSAID painkillers together unless explicitly directed by a doctor.',
+            'Consult your pharmacist about single-agent alternatives.',
+          ],
+      allergyConflicts: [],
+    };
+  }
+
+  const isParacetamolAnticoagulant =
+    (matchesAnySalt(textA, SALT_GROUPS.paracetamol) &&
+      matchesAnySalt(textB, SALT_GROUPS.anticoagulant)) ||
+    (matchesAnySalt(textB, SALT_GROUPS.paracetamol) &&
+      matchesAnySalt(textA, SALT_GROUPS.anticoagulant));
+
+  if (isParacetamolAnticoagulant) {
+    return {
+      score: 62,
+      status: 'caution',
+      severity: 'Moderate (Use With Caution / Doctor Review)',
+      matchedRule: 'ANTICOAGULANT_PARACETAMOL_INR',
+      headline: isHi
+        ? 'मध्यम सावधानी — नियमित उपयोग पर INR / थक्के की निगरानी'
+        : 'Moderate (Use With Caution) — Monitor Blood Clotting',
+      explanation: isHi
+        ? `${medA.brandName} और ${medB.brandName} साथ में कई दिनों तक लेने से खून पतला करने वाली दवा का असर (INR) बढ़ सकता है।`
+        : `Repeated or high doses of Paracetamol with an anticoagulant (${medA.brandName} + ${medB.brandName}) can raise INR and bleeding tendency over several days.`,
+      tips: isHi
+        ? [
+            'आवश्यकता पड़ने पर कम खुराक और सीमित समय तक ही उपयोग करें।',
+            'नियमित लेने की जरूरत हो तो अपने डॉक्टर से INR जांच पूछें।',
+          ]
+        : [
+            'Keep Paracetamol at the lowest effective dose and consult your doctor if needed for more than 2–3 days.',
           ],
       allergyConflicts: [],
     };

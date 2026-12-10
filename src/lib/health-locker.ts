@@ -41,10 +41,14 @@ export type VerificationSource =
   | 'user_upload';
 
 export type PrescriptionVerificationStatus =
+  | 'draft'
+  | 'issued'
   | 'generated'
   | 'pending_verification'
   | 'verified'
-  | 'rejected';
+  | 'rejected'
+  | 'cancelled'
+  | 'amended';
 
 export interface BackendPrescriptionQrCheck {
   found: boolean;
@@ -112,10 +116,14 @@ export function normalizePrescriptionStatus(
   raw: unknown
 ): PrescriptionVerificationStatus {
   if (
+    raw === 'draft' ||
+    raw === 'issued' ||
     raw === 'generated' ||
     raw === 'pending_verification' ||
     raw === 'verified' ||
-    raw === 'rejected'
+    raw === 'rejected' ||
+    raw === 'cancelled' ||
+    raw === 'amended'
   ) {
     return raw;
   }
@@ -1394,7 +1402,7 @@ export async function verifyPrescriptionByQrCode(
 
   try {
     const { data, error } = await supabase.rpc('verify_prescription_qr', {
-      p_code: extractedCode,
+      p_code: cleanPayload,
     });
 
     if (error || !data) {
@@ -1427,10 +1435,13 @@ export async function verifyPrescriptionByQrCode(
     const verifiedByDoctorId = row.verified_by_doctor_id
       ? String(row.verified_by_doctor_id)
       : null;
+    const tokenMatched =
+      typeof row.token_matched === 'boolean' ? row.token_matched : true;
     const isAuthoritativeVerified =
       Boolean(row.is_verified) &&
       status === 'verified' &&
-      Boolean(verifiedByDoctorId);
+      Boolean(verifiedByDoctorId) &&
+      tokenMatched;
 
     return {
       found: true,
@@ -1452,11 +1463,21 @@ export async function verifyPrescriptionByQrCode(
         ? `Authentic prescription verified by ${String(
             row.doctor_name || 'Registered Doctor'
           )} (${String(row.doctor_reg_no || 'NMC Verified')}).`
-        : status === 'rejected'
-          ? 'This prescription was rejected and is not valid.'
-          : status === 'pending_verification'
-            ? 'This prescription is pending backend doctor verification.'
-            : 'This prescription was locally generated and has not been verified by an authorized doctor.',
+        : !tokenMatched
+          ? 'Verification token inside QR code did not match the MEDCHOICE registry record.'
+          : status === 'cancelled'
+            ? `This prescription was cancelled by the issuing doctor${
+                row.amendment_reason ? ` (${String(row.amendment_reason)})` : ''
+              }. Do not dispense.`
+            : status === 'amended'
+              ? `This prescription was amended and superseded by a newer revision${
+                  row.amendment_reason ? ` (${String(row.amendment_reason)})` : ''
+                }.`
+              : status === 'rejected'
+                ? 'This prescription was rejected and is not valid.'
+                : status === 'pending_verification'
+                  ? 'This prescription is pending backend doctor verification.'
+                  : 'This prescription was locally generated and has not been verified by an authorized doctor.',
     };
   } catch {
     return {
@@ -1499,11 +1520,16 @@ export async function saveDoctorPrescriptionToLocker(input: {
   rxDocument: HealthDocument;
   syncedToSupabase: boolean;
   prescriptionStatus: PrescriptionVerificationStatus;
+  prescriptionRowId: string | null;
+  verificationToken: string | null;
+  verifiedByDoctorId: string | null;
+  verifiedAt: string | null;
 }> {
   const todayIso = new Date().toISOString().split('T')[0];
   const verificationId = input.rxCode || generatePrescriptionVerificationId();
   const regNum = input.doctorRegNumber || 'Unverified';
   let syncedToSupabase = Boolean(input.skipRemoteInsert);
+  let prescriptionRowId: string | null = null;
   let prescriptionStatus: PrescriptionVerificationStatus =
     input.skipRemoteInsert &&
     input.backendConfirmation?.status === 'verified' &&
@@ -1564,12 +1590,13 @@ export async function saveDoctorPrescriptionToLocker(input: {
             'Take medicines on time and stay hydrated.',
         })
         .select(
-          'status, verified_by_doctor_id, verified_at, verification_token'
+          'id, status, verified_by_doctor_id, verified_at, verification_token'
         )
         .maybeSingle();
 
       if (!error && insertedRow) {
         syncedToSupabase = true;
+        prescriptionRowId = insertedRow.id ? String(insertedRow.id) : null;
         prescriptionStatus = normalizePrescriptionStatus(insertedRow.status);
         verifiedByDoctorId = insertedRow.verified_by_doctor_id
           ? String(insertedRow.verified_by_doctor_id)
@@ -1692,7 +1719,108 @@ export async function saveDoctorPrescriptionToLocker(input: {
     rxDocument,
     syncedToSupabase,
     prescriptionStatus,
+    prescriptionRowId,
+    verificationToken,
+    verifiedByDoctorId,
+    verifiedAt,
   };
+}
+
+export async function attachPrescriptionFiles(input: {
+  prescriptionRowId?: string | null;
+  patientUserId?: string | null;
+  memberId?: string | null;
+  documentId?: string | null;
+  pdfUrl?: string | null;
+  jpgUrl?: string | null;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (
+    isSupabaseConfigured &&
+    input.prescriptionRowId &&
+    (input.pdfUrl || input.jpgUrl)
+  ) {
+    try {
+      const { data, error } = await supabase.rpc('attach_prescription_files', {
+        p_prescription_id: input.prescriptionRowId,
+        p_pdf_url: input.pdfUrl ?? null,
+        p_jpg_url: input.jpgUrl ?? null,
+      });
+      const res = (data ?? {}) as Record<string, unknown>;
+      if (error || res.ok === false) {
+        return {
+          ok: false,
+          error:
+            error?.message ||
+            (typeof res.error === 'string'
+              ? res.error
+              : 'Failed to attach prescription files.'),
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Network error attaching files.',
+      };
+    }
+  }
+
+  if (input.patientUserId?.trim() && input.documentId && (input.pdfUrl || input.jpgUrl)) {
+    const memberScope = resolveMemberScope(input.memberId);
+    const docs = await readScopedJsonStore<HealthDocument[] | null>(
+      input.patientUserId,
+      HEALTH_DOCUMENTS_SCOPE,
+      null,
+      memberScope
+    );
+    if (Array.isArray(docs)) {
+      const updated = docs.map((d) =>
+        d.id === input.documentId
+          ? {
+              ...d,
+              pdfUrl: input.pdfUrl ?? d.pdfUrl ?? null,
+              jpgUrl: input.jpgUrl ?? d.jpgUrl ?? null,
+              fileUrl: input.pdfUrl || input.jpgUrl || d.fileUrl,
+              mimeType: input.pdfUrl ? 'application/pdf' : d.mimeType,
+            }
+          : d
+      );
+      await writeScopedJsonStore(
+        input.patientUserId,
+        HEALTH_DOCUMENTS_SCOPE,
+        updated,
+        memberScope
+      );
+    }
+  }
+
+  return { ok: true };
+}
+
+export async function amendOrCancelPrescription(input: {
+  prescriptionRowId: string;
+  action: 'cancelled' | 'amended';
+  reason?: string;
+  supersededById?: string | null;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!isSupabaseConfigured || !input.prescriptionRowId) {
+    return { ok: false, error: 'Backend connection required.' };
+  }
+  const { data, error } = await supabase.rpc('amend_or_cancel_prescription', {
+    p_prescription_id: input.prescriptionRowId,
+    p_action: input.action,
+    p_reason: input.reason ?? null,
+    p_superseded_by_id: input.supersededById ?? null,
+  });
+  const res = (data ?? {}) as Record<string, unknown>;
+  if (error || res.ok === false) {
+    return {
+      ok: false,
+      error:
+        error?.message ||
+        (typeof res.error === 'string' ? res.error : 'Failed to update prescription.'),
+    };
+  }
+  return { ok: true };
 }
 
 export async function loadBookedDoctorAccess(

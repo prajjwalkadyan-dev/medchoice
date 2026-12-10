@@ -568,10 +568,14 @@ export default function PatientMedicinesScreen() {
                 </View>
                 <View className="items-end">
                   <Text className="text-base font-extrabold text-primary-dark">
-                    ~₹{alt.approxMrp}
+                    {alt.approxMrp !== null
+                      ? `~₹${alt.approxMrp}${alt.isEstimatedReference ? ' (Est.)' : ''}`
+                      : 'Verify MRP'}
                   </Text>
                   <Text className="text-xs text-slate-500">
-                    Save ~{alt.savingsPercent}%
+                    {alt.savingsPercent !== null
+                      ? `Ref. diff ~${alt.savingsPercent}%`
+                      : 'Check pharmacy strip'}
                   </Text>
                 </View>
               </View>

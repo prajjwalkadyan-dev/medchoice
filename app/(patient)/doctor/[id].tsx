@@ -33,11 +33,13 @@ import {
 } from '@/components/carevault-ui';
 import { ClinicMapView } from '@/components/clinic-map-view';
 import { useAuth } from '@/context/auth-context';
+import { useFamily } from '@/context/family-context';
 import {
   type AppointmentRecord,
   buildGoogleMapsDirectionsUrl,
   createAppointment,
   type DoctorProfile,
+  fetchBookedSlotsForDoctorDate,
   fetchDoctorById,
 } from '@/lib/doctors';
 import {
@@ -86,10 +88,12 @@ export default function DoctorDetailScreen() {
   const router = useRouter();
   const { id } = useLocalSearchParams<{ id?: string }>();
   const { session, user, profile } = useAuth();
+  const { activeMemberId } = useFamily();
   const doctorId = typeof id === 'string' ? id : '';
 
   const [doctor, setDoctor] = useState<DoctorProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [bookedSlots, setBookedSlots] = useState<string[]>([]);
 
   const dateOptions = useMemo(() => buildBookingDates(), []);
   const [selectedDateIso, setSelectedDateIso] = useState(
@@ -125,6 +129,19 @@ export default function DoctorDetailScreen() {
     };
   }, [doctorId]);
 
+  useEffect(() => {
+    let active = true;
+    async function loadSlots() {
+      if (!doctorId || !selectedDateIso) return;
+      const taken = await fetchBookedSlotsForDoctorDate(doctorId, selectedDateIso);
+      if (active) setBookedSlots(taken);
+    }
+    void loadSlots();
+    return () => {
+      active = false;
+    };
+  }, [doctorId, selectedDateIso]);
+
   function handleBack() {
     if (router.canGoBack()) {
       router.back();
@@ -158,7 +175,8 @@ export default function DoctorDetailScreen() {
     const alreadyBooked = await isSlotAlreadyBooked(
       doctor.id,
       selectedDateIso,
-      selectedSlot
+      selectedSlot,
+      session?.user?.id ?? null
     );
     if (alreadyBooked) {
       setSlotTakenError(
@@ -177,12 +195,24 @@ export default function DoctorDetailScreen() {
       patientId: session?.user?.id ?? null,
       patientEmail: user?.email ?? null,
       patientName: profile?.full_name ?? 'Patient',
+      familyMemberSlug: activeMemberId,
       appointmentDate: selectedDateIso,
       timeSlot: selectedSlot,
       visitType,
       reason: reason.trim() || 'General Consultation',
       historyAccessGranted: shareHealthLocker,
     });
+
+    if (created.conflict) {
+      const taken = await fetchBookedSlotsForDoctorDate(doctor.id, selectedDateIso);
+      setBookedSlots(taken);
+      setSubmitting(false);
+      setSlotTakenError(
+        created.error ||
+          `${selectedSlot} on ${selectedDateLabel} was just booked by another patient. Please pick a different time slot.`
+      );
+      return;
+    }
 
     await savePatientAppointmentEntry(
       {
@@ -200,7 +230,7 @@ export default function DoctorDetailScreen() {
         videoCallStatus: created.videoCallStatus,
         reason: reason.trim() || 'General Consultation',
         tokenNumber: created.tokenNumber,
-        status: 'confirmed',
+        status: created.syncedToSupabase ? 'confirmed' : 'pending_sync',
         reminderEnabled: true,
         historyAccessGranted: shareHealthLocker,
         createdAt: new Date().toISOString(),
@@ -209,17 +239,21 @@ export default function DoctorDetailScreen() {
         userId: user?.id ?? null,
         email: user?.email ?? null,
         fullName: profile?.full_name ?? 'Patient',
-        skipRemoteInsert: true,
+        skipRemoteInsert: created.syncedToSupabase,
       }
     );
 
-    await pushNotification({
-      title: 'Appointment Booked',
-      body: `Visit with ${doctor.name} scheduled for ${selectedDateLabel} at ${selectedSlot}.`,
-      category: 'appointment',
-    });
+    if (created.syncedToSupabase) {
+      const taken = await fetchBookedSlotsForDoctorDate(doctor.id, selectedDateIso);
+      setBookedSlots(taken);
+      await pushNotification({
+        title: 'Appointment Booked',
+        body: `Visit with ${doctor.name} scheduled for ${selectedDateLabel} at ${selectedSlot}.`,
+        category: 'appointment',
+      });
+    }
 
-    if (shareHealthLocker) {
+    if (shareHealthLocker && created.syncedToSupabase) {
       await appendConsentAuditLog({
         actor: `${doctor.name} (${doctor.clinicName})`,
         action: 'Consultation record access granted at booking',
@@ -287,22 +321,59 @@ export default function DoctorDetailScreen() {
           >
             {/* Booking Confirmation Card */}
             {confirmedAppointment ? (
-              <SurfaceCard className="bg-benefit-bg border-benefit-border gap-3">
+              <SurfaceCard
+                className={
+                  confirmedAppointment.syncedToSupabase
+                    ? 'bg-benefit-bg border-benefit-border gap-3'
+                    : 'bg-soft-orange-bg border-soft-orange-border gap-3'
+                }
+              >
                 <View className="flex-row items-center gap-2.5">
-                  <CheckCircle2 size={26} color={THEME_COLORS.benefitText} />
-                  <Text className="text-xl font-bold text-benefit-text">
-                    Appointment Confirmed
+                  <CheckCircle2
+                    size={26}
+                    color={
+                      confirmedAppointment.syncedToSupabase
+                        ? THEME_COLORS.benefitText
+                        : THEME_COLORS.softOrangeText
+                    }
+                  />
+                  <Text
+                    className={`text-xl font-bold ${
+                      confirmedAppointment.syncedToSupabase
+                        ? 'text-benefit-text'
+                        : 'text-soft-orange-text'
+                    }`}
+                  >
+                    {confirmedAppointment.syncedToSupabase
+                      ? 'Appointment Confirmed'
+                      : 'Saved Offline — Pending Server Sync'}
                   </Text>
                 </View>
-                <Text className="text-base text-benefit-text leading-6">
-                  Your{' '}
-                  {confirmedAppointment.visitType === 'video'
-                    ? '1-on-1 Video Call'
-                    : 'In-Clinic Visit'}{' '}
-                  with {doctor.name} is booked for {selectedDateLabel} at{' '}
-                  {confirmedAppointment.timeSlot}.
+                <Text
+                  className={`text-base leading-6 ${
+                    confirmedAppointment.syncedToSupabase
+                      ? 'text-benefit-text'
+                      : 'text-soft-orange-text'
+                  }`}
+                >
+                  {confirmedAppointment.syncedToSupabase
+                    ? `Your ${
+                        confirmedAppointment.visitType === 'video'
+                          ? '1-on-1 Video Call'
+                          : 'In-Clinic Visit'
+                      } with ${doctor.name} is booked for ${selectedDateLabel} at ${
+                        confirmedAppointment.timeSlot
+                      }.`
+                    : confirmedAppointment.error ||
+                      'We could not reach the booking server. Your request is queued locally and is NOT yet confirmed by the clinic.'}
                 </Text>
-                <View className="bg-surface border border-benefit-border rounded-xl p-3 gap-1">
+                <View
+                  className={`bg-surface rounded-xl p-3 gap-1 border ${
+                    confirmedAppointment.syncedToSupabase
+                      ? 'border-benefit-border'
+                      : 'border-soft-orange-border'
+                  }`}
+                >
                   <Text className="text-base font-semibold text-royal">
                     Health Locker Access:{' '}
                     {confirmedAppointment.historyAccessGranted
@@ -312,13 +383,14 @@ export default function DoctorDetailScreen() {
                   <Text className="text-base text-slate-600">
                     Booking Ref: {confirmedAppointment.id}
                   </Text>
-                  {confirmedAppointment.videoRoomId ? (
+                  {confirmedAppointment.videoRoomId && confirmedAppointment.syncedToSupabase ? (
                     <Text className="text-base text-primary-dark font-medium">
                       Room ID: {confirmedAppointment.videoRoomId}
                     </Text>
                   ) : null}
                 </View>
-                {confirmedAppointment.visitType === 'video' ? (
+                {confirmedAppointment.visitType === 'video' &&
+                confirmedAppointment.syncedToSupabase ? (
                   <PrimaryButton
                     label="Join 1-on-1 Video Consultation"
                     icon={<Video size={19} color={THEME_COLORS.navy} />}
@@ -332,7 +404,8 @@ export default function DoctorDetailScreen() {
                 <PrimaryButton
                   label="Browse More Doctors"
                   variant={
-                    confirmedAppointment.visitType === 'video'
+                    confirmedAppointment.visitType === 'video' &&
+                    confirmedAppointment.syncedToSupabase
                       ? 'outline'
                       : 'primary'
                   }
@@ -545,19 +618,23 @@ export default function DoctorDetailScreen() {
               {/* Time Slot Chips */}
               <View className="flex-row flex-wrap gap-2.5">
                 {TIME_SLOTS.map((slot) => {
-                  const active = selectedSlot === slot;
+                  const isTaken = bookedSlots.includes(slot);
+                  const active = selectedSlot === slot && !isTaken;
                   return (
                     <Pressable
                       key={slot}
+                      disabled={isTaken}
                       onPress={() => {
                         setSelectedSlot(slot);
                         setSlotTakenError(null);
                         setConfirmedAppointment(null);
                       }}
                       className={`min-h-[48px] px-4 rounded-xl border flex-row items-center gap-2 ${
-                        active
-                          ? 'bg-royal border-royal'
-                          : 'bg-canvas border-surface-border'
+                        isTaken
+                          ? 'bg-slate-100 border-slate-200 opacity-60'
+                          : active
+                            ? 'bg-royal border-royal'
+                            : 'bg-canvas border-surface-border'
                       }`}
                     >
                       <Clock
@@ -566,10 +643,14 @@ export default function DoctorDetailScreen() {
                       />
                       <Text
                         className={`text-base font-semibold ${
-                          active ? 'text-white' : 'text-slate-800'
+                          isTaken
+                            ? 'text-slate-400 line-through'
+                            : active
+                              ? 'text-white'
+                              : 'text-slate-800'
                         }`}
                       >
-                        {slot}
+                        {isTaken ? `${slot} (Booked)` : slot}
                       </Text>
                     </Pressable>
                   );

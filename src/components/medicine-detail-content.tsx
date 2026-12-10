@@ -313,7 +313,9 @@ export function MedicineDetailContent({
                 </View>
                 <View className="bg-mint border border-primary-border px-2.5 py-1 rounded-full">
                   <Text className="text-xs font-extrabold text-primary-dark">
-                    ~₹{alt.approxMrp}
+                    {alt.approxMrp !== null
+                      ? `~₹${alt.approxMrp}${alt.isEstimatedReference ? ' est.' : ''}`
+                      : 'Check strip MRP'}
                   </Text>
                 </View>
               </View>

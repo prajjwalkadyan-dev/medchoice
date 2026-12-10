@@ -18,6 +18,7 @@ import {
   type PrescriptionVerificationStatus,
   verifyPrescriptionByQrCode,
 } from '@/lib/health-locker';
+import { buildQrMatrix } from '@/lib/qr-matrix';
 
 interface QrPrescriptionCardProps {
   verificationId: string;
@@ -40,65 +41,24 @@ interface QrPrescriptionCardProps {
  * with standard 3-corner finder squares from the Verification ID.
  */
 function QrVerificationMatrix({ value }: { value: string }) {
-  const size = 15;
-  const cell = 6;
+  const { totalModules, cells } = useMemo(
+    () => buildQrMatrix(value, 2),
+    [value]
+  );
 
-  const filledCells = useMemo(() => {
-    const cells: { x: number; y: number }[] = [];
-    let seed = 2166136261;
-    for (let i = 0; i < value.length; i++) {
-      seed ^= value.charCodeAt(i);
-      seed = Math.imul(seed, 16777619);
-    }
-
-    const isFinder = (x: number, y: number) => {
-      const topLeft = x < 5 && y < 5;
-      const topRight = x >= size - 5 && y < 5;
-      const bottomLeft = x < 5 && y >= size - 5;
-      return topLeft || topRight || bottomLeft;
-    };
-
-    const drawFinderCell = (lx: number, ly: number) =>
-      lx === 0 ||
-      lx === 4 ||
-      ly === 0 ||
-      ly === 4 ||
-      (lx === 2 && ly === 2);
-
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        if (isFinder(x, y)) {
-          const lx = x >= size - 5 ? x - (size - 5) : x;
-          const ly = y >= size - 5 ? y - (size - 5) : y;
-          if (drawFinderCell(lx, ly)) {
-            cells.push({ x, y });
-          }
-        } else {
-          const bit = ((seed >> ((x * 7 + y * 13) % 24)) ^ (x * y + 3)) & 1;
-          if (bit === 1) {
-            cells.push({ x, y });
-          }
-        }
-      }
-    }
-
-    return cells;
-  }, [value]);
-
-  const svgDim = size * cell;
+  const svgDim = 92;
 
   return (
     <View className="p-2 bg-surface border border-surface-border rounded-xl items-center justify-center">
-      <Svg width={svgDim} height={svgDim} viewBox={`0 0 ${svgDim} ${svgDim}`}>
-        <Rect x={0} y={0} width={svgDim} height={svgDim} fill="#FFFFFF" />
-        {filledCells.map((c, idx) => (
+      <Svg width={svgDim} height={svgDim} viewBox={`0 0 ${totalModules} ${totalModules}`}>
+        <Rect x={0} y={0} width={totalModules} height={totalModules} fill="#FFFFFF" />
+        {cells.map((c, idx) => (
           <Rect
             key={idx}
-            x={c.x * cell}
-            y={c.y * cell}
-            width={cell - 0.5}
-            height={cell - 0.5}
-            rx={1}
+            x={c.x}
+            y={c.y}
+            width={1}
+            height={1}
             fill="#102A56"
           />
         ))}
@@ -154,11 +114,15 @@ export function QrPrescriptionCard({
 
     const statusLabel = isAuthoritativelyVerified
       ? 'VERIFIED BY REGISTERED DOCTOR'
-      : effectiveStatus === 'pending_verification'
-        ? 'PENDING BACKEND VERIFICATION'
-        : effectiveStatus === 'rejected'
-          ? 'VERIFICATION REJECTED'
-          : 'SELF-GENERATED / UNVERIFIED';
+      : effectiveStatus === 'cancelled'
+        ? 'CANCELLED BY ISSUING DOCTOR'
+        : effectiveStatus === 'amended'
+          ? 'AMENDED / SUPERSEDED BY NEWER RX'
+          : effectiveStatus === 'pending_verification'
+            ? 'PENDING BACKEND VERIFICATION'
+            : effectiveStatus === 'rejected'
+              ? 'VERIFICATION REJECTED'
+              : 'SELF-GENERATED / UNVERIFIED';
 
     const message = [
       `MEDCHOICE DIGITAL PRESCRIPTION (${statusLabel})`,
@@ -203,6 +167,13 @@ export function QrPrescriptionCard({
               <Clock3 size={15} color={THEME_COLORS.softOrangeText} />
               <Text className="text-base font-bold text-soft-orange-text">
                 Pending Verification
+              </Text>
+            </View>
+          ) : effectiveStatus === 'cancelled' || effectiveStatus === 'amended' ? (
+            <View className="flex-row items-center self-start gap-1.5 bg-allergy-bg border border-allergy-border px-3 py-1 rounded-full">
+              <ShieldAlert size={15} color={THEME_COLORS.warningText} />
+              <Text className="text-base font-bold text-allergy-text">
+                {effectiveStatus === 'cancelled' ? 'Cancelled Rx' : 'Amended / Superseded'}
               </Text>
             </View>
           ) : effectiveStatus === 'rejected' ? (

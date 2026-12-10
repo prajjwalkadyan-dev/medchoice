@@ -6,6 +6,7 @@ import { Linking, Platform, type View } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
 
 import { resolveSignedStorageUrl } from '@/lib/health-locker';
+import { buildQrSvgMarkup } from '@/lib/qr-matrix';
 import {
   PrescriptionDocumentView,
   type PrescriptionSlipData,
@@ -29,49 +30,6 @@ function escapeHtml(str: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-function buildQrSvgMarkup(value: string): string {
-  const size = 13;
-  const cell = 4.5;
-  const dim = size * cell;
-  let seed = 2166136261;
-  for (let i = 0; i < value.length; i++) {
-    seed ^= value.charCodeAt(i);
-    seed = Math.imul(seed, 16777619);
-  }
-
-  const isFinder = (x: number, y: number) =>
-    (x < 4 && y < 4) ||
-    (x >= size - 4 && y < 4) ||
-    (x < 4 && y >= size - 4);
-
-  const drawFinder = (lx: number, ly: number) =>
-    lx === 0 || lx === 3 || ly === 0 || ly === 3 || (lx === 1 && ly === 1);
-
-  const rects: string[] = [];
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      let draw = false;
-      if (isFinder(x, y)) {
-        const lx = x >= size - 4 ? x - (size - 4) : x;
-        const ly = y >= size - 4 ? y - (size - 4) : y;
-        draw = drawFinder(lx, ly);
-      } else {
-        const bit = ((seed >> ((x * 7 + y * 11) % 24)) ^ (x * y + 5)) & 1;
-        draw = bit === 1;
-      }
-      if (draw) {
-        rects.push(
-          `<rect x="${x * cell}" y="${y * cell}" width="${cell - 0.5}" height="${
-            cell - 0.5
-          }" fill="#102A56" />`
-        );
-      }
-    }
-  }
-
-  return `<svg width="${dim}" height="${dim}" viewBox="0 0 ${dim} ${dim}" xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="${dim}" height="${dim}" fill="#FFFFFF" />${rects.join('')}</svg>`;
 }
 
 export function buildPrescriptionHtml(data: PrescriptionSlipData): string {
@@ -212,9 +170,13 @@ export function buildPrescriptionHtml(data: PrescriptionSlipData): string {
         <div><strong>${
           data.verificationStatus === 'verified' && data.verifiedByDoctorId
             ? 'Digitally Signed via MEDCHOICE Verified Partner Portal'
-            : data.verificationStatus === 'pending_verification'
-              ? 'Pending Backend Verification'
-              : 'Self-Generated Digital Slip (Unverified)'
+            : data.verificationStatus === 'cancelled'
+              ? 'CANCELLED PRESCRIPTION — Do Not Dispense'
+              : data.verificationStatus === 'amended'
+                ? 'AMENDED / SUPERSEDED PRESCRIPTION'
+                : data.verificationStatus === 'pending_verification'
+                  ? 'Pending Backend Verification'
+                  : 'Self-Generated Digital Slip (Unverified)'
         }</strong></div>
         <div style="margin-top:4px;color:#0B7E71;font-weight:700;">QR Verification ID: ${escapeHtml(
           data.rxCode
@@ -248,7 +210,7 @@ async function uploadUriToBucket(
       .from(PRESCRIPTION_FILES_BUCKET)
       .upload(storagePath, arrayBuffer, {
         contentType,
-        upsert: true,
+        upsert: false,
       });
 
     if (error) return null;

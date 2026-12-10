@@ -38,7 +38,9 @@ const STATUS_BADGE_MAP: Record<
   { label: string; variant: 'benefit' | 'warning' | 'info' | 'allergy' }
 > = {
   pending: { label: 'Pending', variant: 'warning' },
+  pending_sync: { label: 'Pending Sync', variant: 'warning' },
   confirmed: { label: 'Confirmed', variant: 'benefit' },
+  in_consultation: { label: 'In Consultation', variant: 'info' },
   completed: { label: 'Completed', variant: 'info' },
   cancelled: { label: 'Cancelled', variant: 'allergy' },
 };
@@ -165,17 +167,26 @@ export default function PatientAppointmentsScreen() {
           text: 'Cancel Appointment',
           style: 'destructive',
           onPress: async () => {
-            const updated = await updatePatientAppointmentStatus(
-              apt.id,
-              'cancelled',
-              user?.id ?? null
-            );
-            setAppointments(updated);
-            await pushNotification({
-              title: 'Appointment Cancelled',
-              body: `Your ${apt.timeSlot} visit with ${apt.doctorName} was cancelled.`,
-              category: 'appointment',
-            });
+            try {
+              const updated = await updatePatientAppointmentStatus(
+                apt.id,
+                'cancelled',
+                user?.id ?? null
+              );
+              setAppointments(updated);
+              await pushNotification({
+                title: 'Appointment Cancelled',
+                body: `Your ${apt.timeSlot} visit with ${apt.doctorName} was cancelled.`,
+                category: 'appointment',
+              });
+            } catch (err) {
+              Alert.alert(
+                'Cancellation Failed',
+                err instanceof Error
+                  ? err.message
+                  : 'Unable to cancel this appointment right now.'
+              );
+            }
           },
         },
       ]

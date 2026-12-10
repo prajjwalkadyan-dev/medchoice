@@ -49,6 +49,7 @@ import {
   type DoctorAvailability,
   type DoctorGender,
   type DoctorProfile,
+  fetchBookedSlotsForDoctorDate,
   fetchDoctorProfiles,
   type TimeOfDaySlot,
 } from '@/lib/doctors';
@@ -63,7 +64,7 @@ type DistanceLimit = 'All' | 5 | 15 | 25;
 export default function PatientDoctorsScreen() {
   const router = useRouter();
   const { user, profile } = useAuth();
-  const { seniorMode, bodyTextClass } = useFamily();
+  const { seniorMode, bodyTextClass, activeMemberId } = useFamily();
   const params = useLocalSearchParams<{ disease?: string; query?: string }>();
   const incomingFilter =
     typeof params.disease === 'string'
@@ -104,6 +105,8 @@ export default function PatientDoctorsScreen() {
   const [bookingLoading, setBookingLoading] = useState(false);
   const [quickConfirmed, setQuickConfirmed] =
     useState<AppointmentRecord | null>(null);
+  const [quickBookedSlots, setQuickBookedSlots] = useState<string[]>([]);
+  const [quickBookError, setQuickBookError] = useState<string | null>(null);
 
   useEffect(() => {
     if (incomingFilter) {
@@ -251,11 +254,21 @@ export default function PatientDoctorsScreen() {
     setBookingSlot('10:30 AM');
     setBookingReason('');
     setQuickConfirmed(null);
+    setQuickBookError(null);
+    const todayIso = new Date().toISOString().split('T')[0];
+    void fetchBookedSlotsForDoctorDate(doc.id, todayIso).then((taken) => {
+      setQuickBookedSlots(taken);
+      const firstOpen = ['10:30 AM', '12:00 PM', '05:00 PM', '06:30 PM'].find(
+        (s) => !taken.includes(s)
+      );
+      if (firstOpen) setBookingSlot(firstOpen);
+    });
   }
 
   async function handleConfirmQuickBooking() {
     if (!bookingDoctor) return;
     setBookingLoading(true);
+    setQuickBookError(null);
     try {
       const todayIso = new Date().toISOString().split('T')[0];
       const created = await createAppointment({
@@ -267,12 +280,22 @@ export default function PatientDoctorsScreen() {
         patientId: user?.id ?? null,
         patientEmail: user?.email ?? null,
         patientName: profile?.full_name ?? 'Patient',
+        familyMemberSlug: activeMemberId,
         appointmentDate: todayIso,
         timeSlot: bookingSlot,
         visitType: consultationType,
         reason: bookingReason.trim() || 'General Consultation',
         historyAccessGranted: shareLocker,
       });
+
+      if (created.conflict) {
+        const refreshed = await fetchBookedSlotsForDoctorDate(bookingDoctor.id, todayIso);
+        setQuickBookedSlots(refreshed);
+        setQuickBookError(
+          created.error || `${bookingSlot} is already booked. Choose another slot.`
+        );
+        return;
+      }
 
       await savePatientAppointmentEntry(
         {
@@ -290,7 +313,7 @@ export default function PatientDoctorsScreen() {
           videoCallStatus: created.videoCallStatus,
           reason: bookingReason.trim() || 'General Consultation',
           tokenNumber: created.tokenNumber,
-          status: 'confirmed',
+          status: created.syncedToSupabase ? 'confirmed' : 'pending_sync',
           reminderEnabled: true,
           historyAccessGranted: shareLocker,
           createdAt: new Date().toISOString(),
@@ -299,20 +322,24 @@ export default function PatientDoctorsScreen() {
           userId: user?.id ?? null,
           email: user?.email ?? null,
           fullName: profile?.full_name ?? 'Patient',
-          skipRemoteInsert: true,
+          skipRemoteInsert: created.syncedToSupabase,
         }
       );
 
-      await pushNotification({
-        title:
-          consultationType === 'video'
-            ? 'Video Consultation Booked'
-            : 'Clinic Appointment Booked',
-        body: `Scheduled ${
-          consultationType === 'video' ? '1-on-1 Video Call' : 'Clinic Visit'
-        } with ${bookingDoctor.name} at ${bookingSlot}.`,
-        category: 'appointment',
-      });
+      if (created.syncedToSupabase) {
+        const refreshed = await fetchBookedSlotsForDoctorDate(bookingDoctor.id, todayIso);
+        setQuickBookedSlots(refreshed);
+        await pushNotification({
+          title:
+            consultationType === 'video'
+              ? 'Video Consultation Booked'
+              : 'Clinic Appointment Booked',
+          body: `Scheduled ${
+            consultationType === 'video' ? '1-on-1 Video Call' : 'Clinic Visit'
+          } with ${bookingDoctor.name} at ${bookingSlot}.`,
+          category: 'appointment',
+        });
+      }
 
       setQuickConfirmed(created);
     } finally {
@@ -1000,19 +1027,50 @@ export default function PatientDoctorsScreen() {
 
           <ScrollView contentContainerClassName="p-4 gap-4">
             {quickConfirmed ? (
-              <SurfaceCard className="bg-benefit-bg border-benefit-border gap-3">
+              <SurfaceCard
+                className={
+                  quickConfirmed.syncedToSupabase
+                    ? 'bg-benefit-bg border-benefit-border gap-3'
+                    : 'bg-soft-orange-bg border-soft-orange-border gap-3'
+                }
+              >
                 <View className="flex-row items-center gap-2">
-                  <CheckCircle2 size={24} color={THEME_COLORS.benefitText} />
-                  <Text className="text-xl font-bold text-benefit-text">
-                    Booking Confirmed
+                  <CheckCircle2
+                    size={24}
+                    color={
+                      quickConfirmed.syncedToSupabase
+                        ? THEME_COLORS.benefitText
+                        : THEME_COLORS.softOrangeText
+                    }
+                  />
+                  <Text
+                    className={`text-xl font-bold ${
+                      quickConfirmed.syncedToSupabase
+                        ? 'text-benefit-text'
+                        : 'text-soft-orange-text'
+                    }`}
+                  >
+                    {quickConfirmed.syncedToSupabase
+                      ? 'Booking Confirmed'
+                      : 'Saved Offline — Pending Sync'}
                   </Text>
                 </View>
-                <Text className="text-base text-benefit-text leading-6">
-                  {quickConfirmed.visitType === 'video'
-                    ? `1-on-1 Video Room created (${quickConfirmed.videoRoomId}). Join anytime when your slot starts.`
-                    : `In-Clinic Token #${quickConfirmed.tokenNumber ?? 1} confirmed for ${bookingSlot}.`}
+                <Text
+                  className={`text-base leading-6 ${
+                    quickConfirmed.syncedToSupabase
+                      ? 'text-benefit-text'
+                      : 'text-soft-orange-text'
+                  }`}
+                >
+                  {!quickConfirmed.syncedToSupabase
+                    ? quickConfirmed.error ||
+                      'We could not reach the booking server. This slot is NOT confirmed yet.'
+                    : quickConfirmed.visitType === 'video'
+                      ? `1-on-1 Video Room created (${quickConfirmed.videoRoomId}). Join anytime when your slot starts.`
+                      : `In-Clinic Token #${quickConfirmed.tokenNumber ?? 1} confirmed for ${bookingSlot}.`}
                 </Text>
-                {quickConfirmed.visitType === 'video' ? (
+                {quickConfirmed.visitType === 'video' &&
+                quickConfirmed.syncedToSupabase ? (
                   <PrimaryButton
                     label="Enter 1-on-1 Video Room"
                     icon={<Video size={19} color={THEME_COLORS.navy} />}
@@ -1095,23 +1153,34 @@ export default function PatientDoctorsScreen() {
                   <View className="flex-row flex-wrap gap-2">
                     {['10:30 AM', '12:00 PM', '05:00 PM', '06:30 PM'].map(
                       (slot) => {
-                        const active = bookingSlot === slot;
+                        const taken = quickBookedSlots.includes(slot);
+                        const active = bookingSlot === slot && !taken;
                         return (
                           <Pressable
                             key={slot}
-                            onPress={() => setBookingSlot(slot)}
+                            disabled={taken}
+                            onPress={() => {
+                              setBookingSlot(slot);
+                              setQuickBookError(null);
+                            }}
                             className={`min-h-[44px] px-4 rounded-xl border items-center justify-center ${
-                              active
-                                ? 'bg-primary border-primary'
-                                : 'bg-canvas border-surface-border'
+                              taken
+                                ? 'bg-slate-100 border-slate-200 opacity-60'
+                                : active
+                                  ? 'bg-primary border-primary'
+                                  : 'bg-canvas border-surface-border'
                             }`}
                           >
                             <Text
                               className={`text-base font-bold ${
-                                active ? 'text-navy' : 'text-slate-700'
+                                taken
+                                  ? 'text-slate-400 line-through'
+                                  : active
+                                    ? 'text-navy'
+                                    : 'text-slate-700'
                               }`}
                             >
-                              {slot}
+                              {taken ? `${slot} (Booked)` : slot}
                             </Text>
                           </Pressable>
                         );
@@ -1119,6 +1188,14 @@ export default function PatientDoctorsScreen() {
                     )}
                   </View>
                 </View>
+
+                {quickBookError ? (
+                  <View className="bg-soft-orange-bg border border-soft-orange-border rounded-xl p-3">
+                    <Text className="text-base font-semibold text-soft-orange-text">
+                      {quickBookError}
+                    </Text>
+                  </View>
+                ) : null}
 
                 <FormField
                   label="Reason for Consultation (Optional)"

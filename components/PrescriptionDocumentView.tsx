@@ -2,6 +2,8 @@ import React, { forwardRef, useMemo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import Svg, { Path, Rect } from 'react-native-svg';
 
+import { buildQrMatrix } from '@/lib/qr-matrix';
+
 export interface PrescriptionSlipMedicine {
   name: string;
   genericSalt?: string;
@@ -11,10 +13,14 @@ export interface PrescriptionSlipMedicine {
 }
 
 export type PrescriptionSlipVerificationStatus =
+  | 'draft'
+  | 'issued'
   | 'generated'
   | 'pending_verification'
   | 'verified'
-  | 'rejected';
+  | 'rejected'
+  | 'cancelled'
+  | 'amended';
 
 export interface PrescriptionSlipData {
   rxCode: string;
@@ -38,51 +44,22 @@ export interface PrescriptionSlipData {
 }
 
 function SlipQrMatrix({ value }: { value: string }) {
-  const size = 13;
-  const cell = 4.5;
+  const { totalModules, cells } = useMemo(
+    () => buildQrMatrix(value, 2),
+    [value]
+  );
 
-  const filledCells = useMemo(() => {
-    const cells: { x: number; y: number }[] = [];
-    let seed = 2166136261;
-    for (let i = 0; i < value.length; i++) {
-      seed ^= value.charCodeAt(i);
-      seed = Math.imul(seed, 16777619);
-    }
-
-    const isFinder = (x: number, y: number) =>
-      (x < 4 && y < 4) ||
-      (x >= size - 4 && y < 4) ||
-      (x < 4 && y >= size - 4);
-
-    const drawFinder = (lx: number, ly: number) =>
-      lx === 0 || lx === 3 || ly === 0 || ly === 3 || (lx === 1 && ly === 1);
-
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        if (isFinder(x, y)) {
-          const lx = x >= size - 4 ? x - (size - 4) : x;
-          const ly = y >= size - 4 ? y - (size - 4) : y;
-          if (drawFinder(lx, ly)) cells.push({ x, y });
-        } else {
-          const bit = ((seed >> ((x * 7 + y * 11) % 24)) ^ (x * y + 5)) & 1;
-          if (bit === 1) cells.push({ x, y });
-        }
-      }
-    }
-    return cells;
-  }, [value]);
-
-  const dim = size * cell;
+  const dim = 80;
   return (
-    <Svg width={dim} height={dim} viewBox={`0 0 ${dim} ${dim}`}>
-      <Rect x={0} y={0} width={dim} height={dim} fill="#FFFFFF" />
-      {filledCells.map((c, i) => (
+    <Svg width={dim} height={dim} viewBox={`0 0 ${totalModules} ${totalModules}`}>
+      <Rect x={0} y={0} width={totalModules} height={totalModules} fill="#FFFFFF" />
+      {cells.map((c, i) => (
         <Rect
           key={i}
-          x={c.x * cell}
-          y={c.y * cell}
-          width={cell - 0.5}
-          height={cell - 0.5}
+          x={c.x}
+          y={c.y}
+          width={1}
+          height={1}
           fill="#102A56"
         />
       ))}
@@ -198,9 +175,13 @@ export const PrescriptionDocumentView = forwardRef<
           <Text style={styles.stampTitle}>
             {data.verificationStatus === 'verified' && data.verifiedByDoctorId
               ? 'Digitally Signed via MEDCHOICE Verified Partner Portal'
-              : data.verificationStatus === 'pending_verification'
-                ? 'Pending Verification — Awaiting Backend Doctor Sign-off'
-                : 'Self-Generated Digital Slip (Not Backend Verified)'}
+              : data.verificationStatus === 'cancelled'
+                ? 'CANCELLED PRESCRIPTION — Do Not Dispense'
+                : data.verificationStatus === 'amended'
+                  ? 'AMENDED / SUPERSEDED PRESCRIPTION'
+                  : data.verificationStatus === 'pending_verification'
+                    ? 'Pending Verification — Awaiting Backend Doctor Sign-off'
+                    : 'Self-Generated Digital Slip (Not Backend Verified)'}
           </Text>
           <Text style={styles.stampSub}>
             Verify Rx ID: {data.rxCode} • Reg: {data.doctorRegNo}
@@ -210,7 +191,7 @@ export const PrescriptionDocumentView = forwardRef<
           value={
             data.verificationToken
               ? `${data.rxCode}|${data.verificationToken}`
-              : `${data.rxCode}|${data.doctorRegNo}`
+              : data.rxCode
           }
         />
       </View>

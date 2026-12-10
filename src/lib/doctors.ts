@@ -53,6 +53,7 @@ export interface CreateAppointmentInput {
   patientId?: string | null;
   patientEmail?: string | null;
   patientName?: string | null;
+  familyMemberSlug?: string | null;
   appointmentDate: string;
   timeSlot: string;
   visitType: 'clinic' | 'video';
@@ -71,30 +72,28 @@ export interface AppointmentRecord {
   videoCallStatus?: 'scheduled' | 'doctor_joined' | 'ended';
   historyAccessGranted: boolean;
   tokenNumber?: number;
-  status: 'confirmed';
+  status: 'confirmed' | 'pending_sync' | 'rejected';
   syncedToSupabase: boolean;
+  conflict?: boolean;
+  error?: string;
 }
 
 export function generateVideoRoomSlug(): string {
-  try {
-    const maybeCrypto = globalThis.crypto as
-      | { randomUUID?: () => string }
-      | undefined;
-    if (maybeCrypto?.randomUUID) {
-      return `medchoice-consult-${maybeCrypto.randomUUID()}`;
-    }
-  } catch {
-    // Fallback to UUID v4 generator below
+  const maybeCrypto = globalThis.crypto as
+    | { randomUUID?: () => string; getRandomValues?: (arr: Uint8Array) => Uint8Array }
+    | undefined;
+  if (maybeCrypto?.randomUUID) {
+    return `medchoice-consult-${maybeCrypto.randomUUID()}`;
   }
-  const randomUuid = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(
-    /[xy]/g,
-    (ch) => {
-      const r = (Math.random() * 16) | 0;
-      const v = ch === 'x' ? r : (r & 0x3) | 0x8;
-      return v.toString(16);
-    }
-  );
-  return `medchoice-consult-${randomUuid}`;
+  if (maybeCrypto?.getRandomValues) {
+    const bytes = new Uint8Array(16);
+    maybeCrypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `medchoice-consult-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  throw new Error('Cryptographic generator unavailable for creating consultation room ID.');
 }
 
 export const FALLBACK_DOCTORS: DoctorProfile[] = [
@@ -408,7 +407,9 @@ function normalizeDoctorApplicationRow(
     distanceKm: fallback.distanceKm,
     supportsVideoVisit: true,
     registrationNumber: String(
-      row.medical_reg_number ?? fallback.registrationNumber
+      row.registration_number ??
+        row.medical_reg_number ??
+        fallback.registrationNumber
     ),
     experienceYears: fallback.experienceYears,
     verificationStatus:
@@ -495,102 +496,142 @@ export async function fetchDoctorById(id: string): Promise<DoctorProfile | null>
   return null;
 }
 
+export async function fetchBookedSlotsForDoctorDate(
+  doctorId: string,
+  appointmentDate: string
+): Promise<string[]> {
+  if (!isSupabaseConfigured || !/^[0-9a-f-]{36}$/i.test(doctorId) || !appointmentDate) {
+    return [];
+  }
+  try {
+    const { data, error } = await supabase.rpc('get_doctor_booked_slots', {
+      p_doctor_application_id: doctorId,
+      p_appointment_date: appointmentDate,
+    });
+    if (!error && Array.isArray(data)) {
+      return data.map((s) => String(s));
+    }
+  } catch {
+    // Network error checking slot availability
+  }
+  return [];
+}
+
 export async function createAppointment(
   input: CreateAppointmentInput
 ): Promise<AppointmentRecord> {
-  let tokenNumber: number | undefined = undefined;
-  const videoRoomId =
-    input.visitType === 'video' ? generateVideoRoomSlug() : null;
-  const videoCallStatus =
-    input.visitType === 'video' ? ('scheduled' as const) : undefined;
-
-  if (isSupabaseConfigured && input.patientId) {
+  if (
+    isSupabaseConfigured &&
+    input.patientId &&
+    /^[0-9a-f-]{36}$/i.test(input.doctorId)
+  ) {
     try {
-      if (input.visitType === 'clinic') {
-        const { data: latest } = await supabase
-          .from('appointments')
-          .select('token_number')
-          .eq('doctor_application_id', input.doctorId)
-          .eq('appointment_date', input.appointmentDate)
-          .order('token_number', { ascending: false })
-          .limit(1);
+      const { data, error } = await supabase.rpc('book_appointment_atomic', {
+        p_doctor_application_id: input.doctorId,
+        p_appointment_date: input.appointmentDate,
+        p_time_slot: input.timeSlot,
+        p_visit_type: input.visitType,
+        p_reason: input.reason?.trim() || 'Consultation',
+        p_history_access_granted: input.historyAccessGranted,
+        p_family_member_slug: input.familyMemberSlug?.trim() || 'self',
+        p_patient_name: input.patientName ?? 'Patient',
+        p_patient_email: input.patientEmail ?? null,
+      });
 
-        const maxToken =
-          Array.isArray(latest) &&
-          latest[0] &&
-          typeof latest[0].token_number === 'number'
-            ? latest[0].token_number
-            : 0;
-        tokenNumber = maxToken + 1;
-      }
-
-      const { data, error } = await supabase
-        .from('appointments')
-        .insert({
-          doctor_application_id: /^[0-9a-f-]{36}$/i.test(input.doctorId)
-            ? input.doctorId
-            : null,
-          doctor_name: input.doctorName ?? null,
-          specialty: input.specialty ?? null,
-          clinic_name: input.clinicName ?? null,
-          doctor_reg_no: input.doctorRegNo ?? null,
-          patient_user_id: input.patientId,
-          patient_email: input.patientEmail ?? null,
-          patient_name: input.patientName ?? 'Patient',
-          appointment_date: input.appointmentDate,
-          time_slot: input.timeSlot,
-          visit_type: input.visitType,
-          consultation_type: input.visitType,
-          video_room_id: videoRoomId,
-          video_call_status: videoCallStatus ?? 'scheduled',
-          reason: input.reason?.trim() || 'Consultation',
-          token_number: tokenNumber ?? null,
-          history_access_granted: input.historyAccessGranted,
-          status: 'confirmed',
-        })
-        .select('id, token_number, video_room_id, video_call_status')
-        .maybeSingle();
-
-      if (!error) {
+      const rpcRes = (data ?? {}) as Record<string, unknown>;
+      if (!error && rpcRes.ok === true && rpcRes.id) {
         return {
-          id: String(data?.id ?? `apt-${Date.now()}`),
+          id: String(rpcRes.id),
           doctorId: input.doctorId,
           appointmentDate: input.appointmentDate,
           timeSlot: input.timeSlot,
           visitType: input.visitType,
           consultationType: input.visitType,
-          videoRoomId: data?.video_room_id ?? videoRoomId,
+          videoRoomId: rpcRes.video_room_id
+            ? String(rpcRes.video_room_id)
+            : null,
           videoCallStatus:
-            (data?.video_call_status as
+            (rpcRes.video_call_status as
               | 'scheduled'
               | 'doctor_joined'
-              | 'ended') ?? videoCallStatus,
+              | 'ended') ?? undefined,
           historyAccessGranted: input.historyAccessGranted,
           tokenNumber:
-            typeof data?.token_number === 'number'
-              ? data.token_number
-              : tokenNumber,
+            typeof rpcRes.token_number === 'number'
+              ? rpcRes.token_number
+              : undefined,
           status: 'confirmed',
           syncedToSupabase: true,
         };
       }
-    } catch {
-      // Fallback below
+
+      if (rpcRes.conflict === true) {
+        return {
+          id: '',
+          doctorId: input.doctorId,
+          appointmentDate: input.appointmentDate,
+          timeSlot: input.timeSlot,
+          visitType: input.visitType,
+          consultationType: input.visitType,
+          historyAccessGranted: input.historyAccessGranted,
+          status: 'rejected',
+          syncedToSupabase: false,
+          conflict: true,
+          error:
+            typeof rpcRes.error === 'string'
+              ? rpcRes.error
+              : 'Selected slot is already booked.',
+        };
+      }
+
+      return {
+        id: `apt-local-${Date.now()}`,
+        doctorId: input.doctorId,
+        appointmentDate: input.appointmentDate,
+        timeSlot: input.timeSlot,
+        visitType: input.visitType,
+        consultationType: input.visitType,
+        videoRoomId: null,
+        historyAccessGranted: input.historyAccessGranted,
+        status: 'pending_sync',
+        syncedToSupabase: false,
+        error:
+          error?.message ||
+          (typeof rpcRes.error === 'string'
+            ? rpcRes.error
+            : 'Unable to confirm booking with server right now.'),
+      };
+    } catch (err) {
+      return {
+        id: `apt-local-${Date.now()}`,
+        doctorId: input.doctorId,
+        appointmentDate: input.appointmentDate,
+        timeSlot: input.timeSlot,
+        visitType: input.visitType,
+        consultationType: input.visitType,
+        videoRoomId: null,
+        historyAccessGranted: input.historyAccessGranted,
+        status: 'pending_sync',
+        syncedToSupabase: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Network error while booking appointment.',
+      };
     }
   }
 
   return {
-    id: `apt-${Date.now()}`,
+    id: `apt-local-${Date.now()}`,
     doctorId: input.doctorId,
     appointmentDate: input.appointmentDate,
     timeSlot: input.timeSlot,
     visitType: input.visitType,
     consultationType: input.visitType,
-    videoRoomId,
-    videoCallStatus,
+    videoRoomId: null,
     historyAccessGranted: input.historyAccessGranted,
-    tokenNumber,
-    status: 'confirmed',
+    status: 'pending_sync',
     syncedToSupabase: false,
+    error: 'Offline or invalid clinic identifier — appointment not synced to server yet.',
   };
 }

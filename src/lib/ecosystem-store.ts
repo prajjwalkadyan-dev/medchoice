@@ -17,7 +17,9 @@ import {
 
 export type AppointmentStatus =
   | 'pending'
+  | 'pending_sync'
   | 'confirmed'
+  | 'in_consultation'
   | 'completed'
   | 'cancelled';
 
@@ -455,6 +457,7 @@ export async function loadPatientAppointments(
           status:
             row.status === 'pending' ||
             row.status === 'confirmed' ||
+            row.status === 'in_consultation' ||
             row.status === 'completed' ||
             row.status === 'cancelled'
               ? row.status
@@ -483,28 +486,26 @@ export async function loadPatientAppointments(
 export async function isSlotAlreadyBooked(
   doctorId: string,
   appointmentDate: string,
-  timeSlot: string
+  timeSlot: string,
+  patientUserId?: string | null
 ): Promise<boolean> {
-  if (isSupabaseConfigured) {
+  if (isSupabaseConfigured && /^[0-9a-f-]{36}$/i.test(doctorId)) {
     try {
-      const { data } = await supabase
-        .from('appointments')
-        .select('id')
-        .eq('doctor_application_id', doctorId)
-        .eq('appointment_date', appointmentDate)
-        .eq('time_slot', timeSlot)
-        .in('status', ['pending', 'confirmed'])
-        .limit(1);
-
-      if (Array.isArray(data) && data.length > 0) {
-        return true;
+      const { data, error } = await supabase.rpc('get_doctor_booked_slots', {
+        p_doctor_application_id: doctorId,
+        p_appointment_date: appointmentDate,
+      });
+      if (!error && Array.isArray(data)) {
+        if (data.some((s) => String(s) === timeSlot)) {
+          return true;
+        }
       }
     } catch {
-      // Check local cache below
+      // Check user's scoped cache below
     }
   }
 
-  const list = await loadPatientAppointments();
+  const list = await loadPatientAppointments(patientUserId);
   return list.some(
     (item) =>
       item.doctorId === doctorId &&
@@ -549,16 +550,19 @@ export async function advanceClinicTokenState(
   doctorApplicationId?: string | null
 ): Promise<ClinicTokenState> {
   const current = await loadClinicTokenState(doctorApplicationId);
-  const nextToken = current.currentlyServingToken + 1;
+  let nextToken = current.currentlyServingToken + 1;
 
   if (isSupabaseConfigured && doctorApplicationId) {
     try {
-      await supabase
-        .from('doctor_applications')
-        .update({ current_serving_token: nextToken })
-        .eq('id', doctorApplicationId);
+      const { data, error } = await supabase.rpc('advance_clinic_serving_token', {
+        p_doctor_application_id: doctorApplicationId,
+      });
+      const res = (data ?? {}) as Record<string, unknown>;
+      if (!error && res.ok === true && typeof res.current_serving_token === 'number') {
+        nextToken = res.current_serving_token;
+      }
     } catch {
-      // Keep optimistic cached token update
+      // Keep local queue fallback only when offline
     }
   }
 
@@ -616,6 +620,7 @@ export async function loadDoctorAppointmentsFromSupabase(
       status:
         row.status === 'pending' ||
         row.status === 'confirmed' ||
+        row.status === 'in_consultation' ||
         row.status === 'completed' ||
         row.status === 'cancelled'
           ? row.status
@@ -640,33 +645,19 @@ export async function savePatientAppointmentEntry(
 ): Promise<PatientAppointmentEntry[]> {
   let assignedToken = entry.tokenNumber;
 
+  let syncedRemotely = Boolean(patientMeta?.skipRemoteInsert && entry.status === 'confirmed');
+
   if (
     isSupabaseConfigured &&
     patientMeta?.userId &&
     !patientMeta.skipRemoteInsert
   ) {
     try {
-      if (entry.visitType === 'clinic') {
-        const { data: existingRows } = await supabase
-          .from('appointments')
-          .select('token_number')
-          .eq('doctor_application_id', entry.doctorId)
-          .eq('appointment_date', entry.appointmentDate)
-          .order('token_number', { ascending: false })
-          .limit(1);
-
-        const maxToken =
-          Array.isArray(existingRows) &&
-          existingRows[0] &&
-          typeof existingRows[0].token_number === 'number'
-            ? existingRows[0].token_number
-            : 0;
-        assignedToken = assignedToken ?? maxToken + 1;
-      }
-
+      const consultType = entry.visitType === 'video' ? 'video' : 'in_clinic';
       const { data: inserted, error } = await supabase
         .from('appointments')
         .insert({
+          patient_id: patientMeta.userId,
           patient_user_id: patientMeta.userId,
           patient_email: patientMeta.email ?? null,
           patient_name: patientMeta.fullName ?? 'Patient',
@@ -680,13 +671,11 @@ export async function savePatientAppointmentEntry(
           appointment_date: entry.appointmentDate,
           time_slot: entry.timeSlot,
           visit_type: entry.visitType,
-          consultation_type: entry.consultationType ?? entry.visitType,
+          consultation_type: consultType,
           video_room_id: entry.videoRoomId ?? null,
-          video_call_status:
-            entry.videoCallStatus ??
-            (entry.visitType === 'video' ? 'scheduled' : 'scheduled'),
+          video_call_status: entry.videoCallStatus ?? 'scheduled',
           reason: entry.reason,
-          token_number: assignedToken ?? null,
+          token_number: entry.visitType === 'clinic' ? (assignedToken ?? 1) : 0,
           history_access_granted: entry.historyAccessGranted,
           status: 'confirmed',
         })
@@ -694,6 +683,7 @@ export async function savePatientAppointmentEntry(
         .maybeSingle();
 
       if (!error && inserted?.id) {
+        syncedRemotely = true;
         entry = {
           ...entry,
           id: String(inserted.id),
@@ -704,30 +694,27 @@ export async function savePatientAppointmentEntry(
               | 'doctor_joined'
               | 'ended') ?? entry.videoCallStatus,
           tokenNumber:
-            typeof inserted.token_number === 'number'
+            typeof inserted.token_number === 'number' && entry.visitType === 'clinic'
               ? inserted.token_number
               : assignedToken,
+          status: 'confirmed',
         };
       }
     } catch {
-      // Offline / local fallback handled below
+      syncedRemotely = false;
     }
   }
 
   const current = await loadPatientAppointments(patientMeta?.userId);
-  const highestToken = current.reduce(
-    (max, item) => Math.max(max, item.tokenNumber ?? 0),
-    0
-  );
   const enriched: PatientAppointmentEntry = {
     ...entry,
-    tokenNumber:
-      entry.visitType === 'clinic'
-        ? assignedToken ?? highestToken + 1
-        : undefined,
+    status: syncedRemotely ? entry.status : entry.status === 'cancelled' ? 'cancelled' : 'pending_sync',
+    tokenNumber: entry.visitType === 'clinic' ? assignedToken : undefined,
   };
   const next = [enriched, ...current.filter((c) => c.id !== enriched.id)];
-  await writeJsonStore(PATIENT_APPOINTMENTS_KEY, next);
+  if (patientMeta?.userId?.trim()) {
+    await writeScopedJsonStore(patientMeta.userId, 'appointments', next);
+  }
   return next;
 }
 
@@ -737,13 +724,12 @@ export async function updatePatientAppointmentStatus(
   patientUserId?: string | null
 ): Promise<PatientAppointmentEntry[]> {
   if (isSupabaseConfigured && /^[0-9a-f-]{36}$/i.test(appointmentId)) {
-    try {
-      await supabase
-        .from('appointments')
-        .update({ status })
-        .eq('id', appointmentId);
-    } catch {
-      // Keep local update
+    const { error } = await supabase
+      .from('appointments')
+      .update({ status })
+      .eq('id', appointmentId);
+    if (error) {
+      throw new Error(error.message || 'Unable to update appointment status on server.');
     }
   }
 
@@ -751,7 +737,9 @@ export async function updatePatientAppointmentStatus(
   const next = current.map((item) =>
     item.id === appointmentId ? { ...item, status } : item
   );
-  await writeJsonStore(PATIENT_APPOINTMENTS_KEY, next);
+  if (patientUserId?.trim()) {
+    await writeScopedJsonStore(patientUserId, 'appointments', next);
+  }
   return next;
 }
 

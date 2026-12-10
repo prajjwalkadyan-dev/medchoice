@@ -35,9 +35,11 @@ import {
 import { useAuth } from '@/context/auth-context';
 import { loadPatientAppointments } from '@/lib/ecosystem-store';
 import {
+  attachPrescriptionFiles,
   generatePrescriptionVerificationId,
   saveDoctorPrescriptionToLocker,
 } from '@/lib/health-locker';
+import { checkDoctorPrescriptionAllergy } from '@/lib/medicines';
 import {
   generateAndUploadPrescriptionFiles,
   PrescriptionDocumentView,
@@ -304,6 +306,21 @@ export default function VideoConsultationRoomScreen() {
     profile?.full_name,
   ]);
 
+  const [slipMetaOverride, setSlipMetaOverride] = useState<{
+    rxCode?: string;
+    verificationToken?: string | null;
+    verificationStatus?: 'generated' | 'pending_verification' | 'verified' | 'rejected';
+    verifiedByDoctorId?: string | null;
+  } | null>(null);
+
+  const rxAllergyWarning = useMemo(() => {
+    const meds = [
+      ...medicinesList.map((m) => ({ name: m.name })),
+      ...(medName.trim() ? [{ name: medName.trim() }] : []),
+    ];
+    return checkDoctorPrescriptionAllergy(meds, details.patientAllergies);
+  }, [details.patientAllergies, medName, medicinesList]);
+
   function handleAddMedicine() {
     if (!medName.trim()) return;
     setMedicinesList((prev) => [
@@ -360,6 +377,40 @@ export default function VideoConsultationRoomScreen() {
         duration: item.duration,
       }));
 
+      // Step 1: Atomically insert & verify DB prescription row first so QR encodes real DB token
+      const savedRx = await saveDoctorPrescriptionToLocker({
+        rxCode,
+        doctorName: details.doctorName,
+        doctorRegNumber: details.doctorRegNo,
+        doctorUserId: user?.id ?? null,
+        doctorApplicationId: details.doctorApplicationId,
+        patientUserId: details.patientUserId,
+        memberId: details.familyMemberSlug,
+        patientName: details.patientName,
+        appointmentId: cleanAppointmentId,
+        clinicName: details.clinicName,
+        diagnosis: diagnosis.trim(),
+        prescribedMedicines: formattedItems.map((i) => ({
+          name: i.name,
+          dosage: i.dosage,
+        })),
+        adviceNotes: `Follow up in ${safeFollowUp} days.`,
+      });
+
+      const authoritativeStatus =
+        savedRx.prescriptionStatus === 'verified' ||
+        savedRx.prescriptionStatus === 'pending_verification' ||
+        savedRx.prescriptionStatus === 'rejected'
+          ? savedRx.prescriptionStatus
+          : 'generated';
+
+      setSlipMetaOverride({
+        rxCode,
+        verificationToken: savedRx.verificationToken,
+        verificationStatus: authoritativeStatus,
+        verifiedByDoctorId: savedRx.verifiedByDoctorId,
+      });
+
       const slipData: PrescriptionSlipData = {
         rxCode,
         clinicName: details.clinicName,
@@ -385,17 +436,12 @@ export default function VideoConsultationRoomScreen() {
         })),
         followUpDays: safeFollowUp,
         advice: `Follow up in ${safeFollowUp} days or earlier if symptoms persist.`,
-        verificationStatus:
-          doctorApplication?.verification_status === 'verified' && user?.id
-            ? 'verified'
-            : 'generated',
-        verifiedByDoctorId:
-          doctorApplication?.verification_status === 'verified' && user?.id
-            ? user.id
-            : null,
+        verificationStatus: authoritativeStatus,
+        verifiedByDoctorId: savedRx.verifiedByDoctorId,
+        verificationToken: savedRx.verificationToken,
       };
 
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await new Promise((resolve) => setTimeout(resolve, 90));
 
       const uploadedFiles = await generateAndUploadPrescriptionFiles({
         data: slipData,
@@ -403,104 +449,32 @@ export default function VideoConsultationRoomScreen() {
         patientId: details.patientUserId || cleanAppointmentId,
       });
 
-      let backendConfirmation:
-        | {
-            status?: 'generated' | 'pending_verification' | 'verified' | 'rejected';
-            verifiedByDoctorId?: string | null;
-            verifiedAt?: string | null;
-            verificationToken?: string | null;
-          }
-        | undefined;
-
-      if (isSupabaseConfigured && user?.id) {
-        const { data: insertedRow, error: insertError } = await supabase
-          .from('prescriptions')
-          .insert({
-            rx_code: rxCode,
-            verification_id: rxCode,
-            appointment_id: /^[0-9a-f-]{36}$/i.test(cleanAppointmentId)
-              ? cleanAppointmentId
-              : null,
-            patient_id: details.patientUserId,
-            patient_user_id: details.patientUserId,
-            family_member_slug: details.familyMemberSlug,
-            patient_name: details.patientName,
-            doctor_id: user.id,
-            doctor_user_id: user.id,
-            doctor_application_id: details.doctorApplicationId,
-            doctor_name: details.doctorName,
-            doctor_reg_no: details.doctorRegNo,
-            doctor_registration_number: details.doctorRegNo,
-            clinic_name: details.clinicName,
-            diagnosis: diagnosis.trim(),
-            medicines: formattedItems,
-            items: formattedItems,
-            follow_up_days: safeFollowUp,
-            pdf_url: uploadedFiles.pdfUrl,
-            jpg_url: uploadedFiles.jpgUrl,
-            status: 'verified',
-            special_instructions: `Follow up in ${safeFollowUp} days.`,
-          })
-          .select(
-            'status, verified_by_doctor_id, verified_at, verification_token'
-          )
-          .maybeSingle();
-
-        if (!insertError && insertedRow) {
-          backendConfirmation = {
-            status:
-              insertedRow.status === 'verified' ||
-              insertedRow.status === 'pending_verification' ||
-              insertedRow.status === 'rejected'
-                ? insertedRow.status
-                : 'generated',
-            verifiedByDoctorId: insertedRow.verified_by_doctor_id
-              ? String(insertedRow.verified_by_doctor_id)
-              : null,
-            verifiedAt: insertedRow.verified_at
-              ? String(insertedRow.verified_at)
-              : null,
-            verificationToken: insertedRow.verification_token
-              ? String(insertedRow.verification_token)
-              : null,
-          };
-        }
-
-        if (/^[0-9a-f-]{36}$/i.test(cleanAppointmentId)) {
-          await supabase
-            .from('appointments')
-            .update({
-              status: 'completed',
-              video_call_status: 'ended',
-            })
-            .eq('id', cleanAppointmentId);
-        }
+      if (uploadedFiles.pdfUrl || uploadedFiles.jpgUrl) {
+        await attachPrescriptionFiles({
+          prescriptionRowId: savedRx.prescriptionRowId,
+          patientUserId: details.patientUserId ?? user?.id ?? null,
+          memberId: details.familyMemberSlug,
+          documentId: savedRx.rxDocument.id,
+          pdfUrl: uploadedFiles.pdfUrl,
+          jpgUrl: uploadedFiles.jpgUrl,
+        });
       }
 
-      await saveDoctorPrescriptionToLocker({
-        rxCode,
-        doctorName: details.doctorName,
-        doctorRegNumber: details.doctorRegNo,
-        doctorUserId: user?.id ?? null,
-        doctorApplicationId: details.doctorApplicationId,
-        patientUserId: details.patientUserId,
-        memberId: details.familyMemberSlug,
-        patientName: details.patientName,
-        appointmentId: cleanAppointmentId,
-        clinicName: details.clinicName,
-        diagnosis: diagnosis.trim(),
-        prescribedMedicines: formattedItems.map((i) => ({
-          name: i.name,
-          dosage: i.dosage,
-        })),
-        adviceNotes: `Follow up in ${safeFollowUp} days.`,
-        pdfUrl: uploadedFiles.pdfUrl,
-        jpgUrl: uploadedFiles.jpgUrl,
-        skipRemoteInsert: true,
-        backendConfirmation,
-      });
+      if (
+        isSupabaseConfigured &&
+        /^[0-9a-f-]{36}$/i.test(cleanAppointmentId)
+      ) {
+        await supabase
+          .from('appointments')
+          .update({
+            status: 'completed',
+            video_call_status: 'ended',
+          })
+          .eq('id', cleanAppointmentId);
+      }
 
       setRxSentCode(rxCode);
+      setSlipMetaOverride(null);
       setDraftRxCode(generatePrescriptionVerificationId());
       setMedicinesList([]);
       setDiagnosis('');
@@ -830,6 +804,15 @@ export default function VideoConsultationRoomScreen() {
                   onChangeText={setFollowUpDays}
                 />
 
+                {rxAllergyWarning ? (
+                  <View className="bg-allergy-bg border border-allergy-border rounded-xl p-3 flex-row items-start gap-2">
+                    <AlertTriangle size={18} color={THEME_COLORS.warningText} />
+                    <Text className="flex-1 text-base font-semibold text-allergy-text">
+                      Safety Alert: {rxAllergyWarning}
+                    </Text>
+                  </View>
+                ) : null}
+
                 <PrimaryButton
                   label="Sign & Send to Patient (PDF + JPG)"
                   loading={sendingRx}
@@ -846,7 +829,7 @@ export default function VideoConsultationRoomScreen() {
               <PrescriptionDocumentView
                 ref={slipViewRef}
                 data={{
-                  rxCode: draftRxCode,
+                  rxCode: slipMetaOverride?.rxCode || draftRxCode,
                   clinicName: details.clinicName,
                   clinicAddress: doctorApplication?.clinic_address || '',
                   doctorName: details.doctorName,
@@ -881,15 +864,19 @@ export default function VideoConsultationRoomScreen() {
                           ]
                         : [],
                   verificationStatus:
-                    doctorApplication?.verification_status === 'verified' &&
+                    slipMetaOverride?.verificationStatus ||
+                    (doctorApplication?.verification_status === 'verified' &&
                     user?.id
                       ? 'verified'
-                      : 'generated',
+                      : 'generated'),
                   verifiedByDoctorId:
-                    doctorApplication?.verification_status === 'verified' &&
-                    user?.id
-                      ? user.id
-                      : null,
+                    slipMetaOverride?.verifiedByDoctorId !== undefined
+                      ? slipMetaOverride.verifiedByDoctorId
+                      : doctorApplication?.verification_status === 'verified' &&
+                          user?.id
+                        ? user.id
+                        : null,
+                  verificationToken: slipMetaOverride?.verificationToken ?? null,
                   followUpDays: Number.parseInt(followUpDays, 10) || 5,
                 }}
               />

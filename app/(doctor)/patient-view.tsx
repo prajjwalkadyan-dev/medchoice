@@ -54,6 +54,7 @@ import {
   saveDoctorQueue,
 } from '@/lib/doctor-portal';
 import {
+  attachPrescriptionFiles,
   DEFAULT_PATIENT_VITALS,
   doctorFetchConsentedRecords,
   formatReadableDate,
@@ -65,7 +66,10 @@ import {
   resolveMedicineId,
   saveDoctorPrescriptionToLocker,
 } from '@/lib/health-locker';
-import { FALLBACK_MEDICINES } from '@/lib/medicines';
+import {
+  checkDoctorPrescriptionAllergy,
+  FALLBACK_MEDICINES,
+} from '@/lib/medicines';
 
 interface RxMedicineItem {
   id: string;
@@ -189,25 +193,22 @@ export default function DoctorPatientViewScreen() {
     );
   }, [medicineQuery]);
 
+  const [slipMetaOverride, setSlipMetaOverride] = useState<{
+    rxCode?: string;
+    verificationToken?: string | null;
+    verificationStatus?: 'generated' | 'pending_verification' | 'verified' | 'rejected';
+    verifiedByDoctorId?: string | null;
+  } | null>(null);
+
   const allergyWarningClash = useMemo(() => {
-    if (allergies.length === 0) return null;
-    const lowerAllergies = allergies.map((a) => a.toLowerCase());
-    for (const med of rxMedicines) {
-      const catalogItem = FALLBACK_MEDICINES.find(
-        (m) =>
-          m.id === med.medicineId ||
-          m.brandName.toLowerCase() === med.name.toLowerCase()
-      );
-      const haystack = `${med.name} ${catalogItem?.genericSalt ?? ''} ${
-        catalogItem?.whoCannotConsume.join(' ') ?? ''
-      }`.toLowerCase();
-      const matched = lowerAllergies.find((a) => haystack.includes(a));
-      if (matched) {
-        return `${med.name} may conflict with patient's listed allergy (${matched}).`;
-      }
-    }
-    return null;
-  }, [allergies, rxMedicines]);
+    const candidateMeds = [
+      ...rxMedicines,
+      ...(medicineQuery.trim()
+        ? [{ name: medicineQuery.trim(), medicineId: resolveMedicineId(medicineQuery.trim()) }]
+        : []),
+    ];
+    return checkDoctorPrescriptionAllergy(candidateMeds, allergies);
+  }, [allergies, medicineQuery, rxMedicines]);
 
   async function handleUnlockPatientInline() {
     if (!/^\d{6}$/.test(pinEntry.trim())) {
@@ -319,6 +320,47 @@ export default function DoctorPatientViewScreen() {
     const activeClinicName =
       doctorApplication?.clinic_name || clinicSetup.clinicName;
 
+    const targetPatientUid =
+      selectedPatient.patientUserId ||
+      (/^[0-9a-f-]{36}$/i.test(selectedPatient.id)
+        ? selectedPatient.id
+        : null);
+    const targetMemberSlug = selectedPatient.familyMemberSlug || 'self';
+
+    // Step 1: Atomically create & verify the DB prescription row first so QR encodes real DB token
+    const savedRx = await saveDoctorPrescriptionToLocker({
+      rxCode: draftRxCode,
+      doctorName: activeDocName,
+      doctorRegNumber: activeRegNo,
+      doctorUserId: user?.id ?? null,
+      doctorApplicationId: doctorApplication?.id ?? null,
+      patientUserId: targetPatientUid,
+      memberId: targetMemberSlug,
+      patientName: selectedPatient.patientName,
+      clinicName: activeClinicName,
+      diagnosis: diagnosis.trim(),
+      prescribedMedicines: medsToSave.map((m) => ({
+        name: m.name,
+        dosage: m.dosage,
+        medicineId: m.medicineId,
+      })),
+      adviceNotes: adviceNotes.trim(),
+    });
+
+    const authoritativeStatus =
+      savedRx.prescriptionStatus === 'verified' ||
+      savedRx.prescriptionStatus === 'pending_verification' ||
+      savedRx.prescriptionStatus === 'rejected'
+        ? savedRx.prescriptionStatus
+        : 'generated';
+
+    setSlipMetaOverride({
+      rxCode: draftRxCode,
+      verificationToken: savedRx.verificationToken,
+      verificationStatus: authoritativeStatus,
+      verifiedByDoctorId: savedRx.verifiedByDoctorId,
+    });
+
     const slipData: PrescriptionSlipData = {
       rxCode: draftRxCode,
       clinicName: activeClinicName,
@@ -342,59 +384,46 @@ export default function DoctorPatientViewScreen() {
         dosage: m.dosage,
       })),
       advice: adviceNotes.trim() || undefined,
-      verificationStatus:
-        doctorApplication?.verification_status === 'verified' && user?.id
-          ? 'verified'
-          : 'generated',
-      verifiedByDoctorId:
-        doctorApplication?.verification_status === 'verified' && user?.id
-          ? user.id
-          : null,
+      verificationStatus: authoritativeStatus,
+      verifiedByDoctorId: savedRx.verifiedByDoctorId,
+      verificationToken: savedRx.verificationToken,
     };
 
-    const targetPatientUid =
-      selectedPatient.patientUserId ||
-      (/^[0-9a-f-]{36}$/i.test(selectedPatient.id)
-        ? selectedPatient.id
-        : null);
-    const targetMemberSlug = selectedPatient.familyMemberSlug || 'self';
-
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Wait a frame so offscreen <PrescriptionDocumentView> flushes the DB-generated verificationToken into its ISO QR
+    await new Promise((resolve) => setTimeout(resolve, 90));
     const uploaded = await generateAndUploadPrescriptionFiles({
       data: slipData,
       viewRef: rxSlipRef,
       patientId: targetPatientUid || selectedPatient.id,
     });
 
-    const { rxDocument } = await saveDoctorPrescriptionToLocker({
-      rxCode: draftRxCode,
-      doctorName: activeDocName,
-      doctorRegNumber: activeRegNo,
-      doctorUserId: user?.id ?? null,
-      doctorApplicationId: doctorApplication?.id ?? null,
-      patientUserId: targetPatientUid,
-      memberId: targetMemberSlug,
-      patientName: selectedPatient.patientName,
-      clinicName: activeClinicName,
-      diagnosis: diagnosis.trim(),
-      prescribedMedicines: medsToSave.map((m) => ({
-        name: m.name,
-        dosage: m.dosage,
-        medicineId: m.medicineId,
-      })),
-      adviceNotes: adviceNotes.trim(),
-      pdfUrl: uploaded.pdfUrl,
-      jpgUrl: uploaded.jpgUrl,
-    });
+    let finalRxDoc = savedRx.rxDocument;
+    if (uploaded.pdfUrl || uploaded.jpgUrl) {
+      await attachPrescriptionFiles({
+        prescriptionRowId: savedRx.prescriptionRowId,
+        patientUserId: targetPatientUid ?? user?.id ?? null,
+        memberId: targetMemberSlug,
+        documentId: savedRx.rxDocument.id,
+        pdfUrl: uploaded.pdfUrl,
+        jpgUrl: uploaded.jpgUrl,
+      });
+      finalRxDoc = {
+        ...savedRx.rxDocument,
+        pdfUrl: uploaded.pdfUrl ?? savedRx.rxDocument.pdfUrl ?? null,
+        jpgUrl: uploaded.jpgUrl ?? savedRx.rxDocument.jpgUrl ?? null,
+        fileUrl: uploaded.pdfUrl || uploaded.jpgUrl || savedRx.rxDocument.fileUrl,
+      };
+    }
 
     await loadAllSharedData();
     setSavingRx(false);
+    setSlipMetaOverride(null);
     setDraftRxCode(generatePrescriptionVerificationId());
     setDiagnosis('');
     setMedicineQuery('');
     setRxMedicines([]);
     setAdviceNotes('');
-    setLastIssuedRx(rxDocument);
+    setLastIssuedRx(finalRxDoc);
     setSavedBanner(true);
   }
 
@@ -834,7 +863,7 @@ export default function DoctorPatientViewScreen() {
         <PrescriptionDocumentView
           ref={rxSlipRef}
           data={{
-            rxCode: draftRxCode,
+            rxCode: slipMetaOverride?.rxCode || draftRxCode,
             clinicName: doctorApplication?.clinic_name || clinicSetup.clinicName,
             clinicAddress:
               doctorApplication?.clinic_address || clinicSetup.address || '',
@@ -859,13 +888,17 @@ export default function DoctorPatientViewScreen() {
               dosage: m.dosage,
             })),
             verificationStatus:
-              doctorApplication?.verification_status === 'verified' && user?.id
+              slipMetaOverride?.verificationStatus ||
+              (doctorApplication?.verification_status === 'verified' && user?.id
                 ? 'verified'
-                : 'generated',
+                : 'generated'),
             verifiedByDoctorId:
-              doctorApplication?.verification_status === 'verified' && user?.id
-                ? user.id
-                : null,
+              slipMetaOverride?.verifiedByDoctorId !== undefined
+                ? slipMetaOverride.verifiedByDoctorId
+                : doctorApplication?.verification_status === 'verified' && user?.id
+                  ? user.id
+                  : null,
+            verificationToken: slipMetaOverride?.verificationToken ?? null,
             advice: adviceNotes.trim() || undefined,
           }}
         />

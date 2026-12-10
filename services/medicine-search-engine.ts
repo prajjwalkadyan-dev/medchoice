@@ -187,13 +187,18 @@ export interface SameSaltAlternative {
   brandName: string;
   saltAndStrength: string;
   manufacturer: string;
-  approxMrp: number;
-  referenceMrp: number;
-  savingsPercent: number;
+  approxMrp: number | null;
+  referenceMrp: number | null;
+  savingsPercent: number | null;
+  isEstimatedReference: boolean;
+  pricingNote?: string;
   isGeneric: boolean;
 }
 
-const CURATED_ALTERNATIVES: Record<string, SameSaltAlternative[]> = {
+const CURATED_ALTERNATIVES: Record<
+  string,
+  Omit<SameSaltAlternative, 'isEstimatedReference'>[]
+> = {
   'dolo-650': [
     {
       id: 'alt-calpol-650',
@@ -392,12 +397,15 @@ export function getSameSaltAlternatives(
   medicine: Medicine
 ): SameSaltAlternative[] {
   if (CURATED_ALTERNATIVES[medicine.id]) {
-    return CURATED_ALTERNATIVES[medicine.id];
+    return CURATED_ALTERNATIVES[medicine.id].map((item) => ({
+      ...item,
+      isEstimatedReference: true,
+      pricingNote: 'Estimated Indian strip MRP — confirm price at pharmacy',
+    }));
   }
 
   const salt = medicine.genericSalt || medicine.brandName;
   const baseName = salt.split('(')[0].trim();
-  const refMrp = 120;
 
   return [
     {
@@ -405,19 +413,23 @@ export function getSameSaltAlternatives(
       brandName: `${baseName} (Generic Equivalent)`,
       saltAndStrength: salt,
       manufacturer: 'Jan Aushadhi / Generic',
-      approxMrp: 38,
-      referenceMrp: refMrp,
-      savingsPercent: 68,
+      approxMrp: null,
+      referenceMrp: null,
+      savingsPercent: null,
+      isEstimatedReference: false,
+      pricingNote: 'Live MRP unavailable — verify printed strip MRP at pharmacy',
       isGeneric: true,
     },
     {
       id: `alt-std-${medicine.id}`,
       brandName: `${baseName} Standard Brand`,
       saltAndStrength: salt,
-      manufacturer: 'Verified Pharmacy Alternative',
-      approxMrp: 86,
-      referenceMrp: refMrp,
-      savingsPercent: 28,
+      manufacturer: 'Licensed Pharmacy Equivalent',
+      approxMrp: null,
+      referenceMrp: null,
+      savingsPercent: null,
+      isEstimatedReference: false,
+      pricingNote: 'Confirm strength & brand equivalence with pharmacist',
       isGeneric: false,
     },
   ];
@@ -660,7 +672,7 @@ export function formatOpenFdaLabelToMedicine(
 
   const activeIngredientsRaw =
     fda.substance_name && fda.substance_name.length > 0
-      ? fda.substance_name.slice(0, 3).map((name) => ({
+      ? fda.substance_name.slice(0, 4).map((name) => ({
           name,
           role: 'Active ingredient listed in OpenFDA drug label',
         }))
@@ -670,6 +682,20 @@ export function formatOpenFdaLabelToMedicine(
             role: 'Active pharmaceutical ingredient',
           },
         ];
+
+  const isCombinationProduct =
+    activeIngredientsRaw.length > 1 ||
+    /\+|\band\b/i.test(genericSalt);
+
+  const combinationCaveat = isCombinationProduct
+    ? 'Multi-ingredient combination product: verify every active salt individually against your allergies and existing medicines.'
+    : null;
+
+  const mergedPrecautions = [
+    ...(combinationCaveat ? [combinationCaveat] : []),
+    ...pregnancyNotes,
+    ...warnings,
+  ].slice(0, 4);
 
   const uniqueSlug = slugifyId(`${rawBrand}-${genericSalt}`);
 
@@ -694,16 +720,20 @@ export function formatOpenFdaLabelToMedicine(
     howItWorks,
     activeIngredients: activeIngredientsRaw,
     whoCannotConsume:
-      whoCannotConsume.length > 0 ? whoCannotConsume : [NOT_VERIFIED_TEXT],
+      whoCannotConsume.length > 0
+        ? whoCannotConsume
+        : [
+            'Contraindication details were incomplete in this OpenFDA label — consult a doctor or pharmacist before use.',
+          ],
     commonSideEffects: common,
     seriousSideEffects: serious,
     drugInteractions,
     precautions:
-      pregnancyNotes.length > 0 || warnings.length > 0
-        ? [...pregnancyNotes, ...warnings].slice(0, 3)
-        : [NOT_VERIFIED_TEXT],
+      mergedPrecautions.length > 0 ? mergedPrecautions : [NOT_VERIFIED_TEXT],
     sideEffectsAndTips: dosageTips,
-    verifiedLabel: 'OpenFDA Drug Label (verify clinical dose with your doctor)',
+    verifiedLabel: isCombinationProduct
+      ? 'OpenFDA Drug Label (Combination product — confirm every ingredient & dose with your doctor)'
+      : 'OpenFDA Drug Label (Verify clinical dose with your doctor)',
   };
 }
 
